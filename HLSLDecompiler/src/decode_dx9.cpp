@@ -15,8 +15,8 @@ static uint64_t operandID = 0;
 static uint64_t instructionID = 0;
 #endif
 
-static uint32_t aui32ImmediateConst[256];
-static uint32_t ui32MaxTemp = 0;
+static thread_local uint32_t aui32ImmediateConst[256];
+static thread_local uint32_t ui32MaxTemp = 0;
 
 uint32_t DX9_DECODE_OPERAND_IS_SRC = 0x1;
 uint32_t DX9_DECODE_OPERAND_IS_DEST = 0x2;
@@ -28,8 +28,8 @@ uint32_t DX9_DECODE_OPERAND_IS_BCONST = 0x20;
 
 #define MAX_INPUTS 64
 
-static DECLUSAGE_DX9 aeInputUsage[MAX_INPUTS];
-static uint32_t aui32InputUsageIndex[MAX_INPUTS];
+static thread_local DECLUSAGE_DX9 aeInputUsage[MAX_INPUTS];
+static thread_local uint32_t aui32InputUsageIndex[MAX_INPUTS];
 
 static void DecodeOperandDX9(const Shader* psShader,
                              const uint32_t ui32Token,

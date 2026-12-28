@@ -47,22 +47,32 @@ namespace
         if (source.size && !source.data[source.size - 1]) --source.size;
         if (!source.size || std::memchr(source.data, 0, source.size)) return;
 
-        output += prefix;
+        size_t prefixLen = std::strlen(prefix);
+        output.reserve(output.size() + prefixLen + source.size + source.size / 16 + 32);
+        output.append(prefix, prefixLen);
+        size_t runStart = 0;
         for (size_t i = 0; i < source.size; ++i)
         {
             unsigned char ch = source.data[i];
             if (ch == '\r' || ch == '\n')
             {
+                if (i > runStart) output.append(source.data + runStart, i - runStart);
                 if (ch == '\r' && i + 1 < source.size && source.data[i + 1] == '\n') ++i;
-                if (output.back() == '\\') output += ' ';
-                output += '\n';
-                if (i + 1 < source.size) output += "// ";
+                if (output.back() == '\\') output.push_back(' ');
+                output.push_back('\n');
+                if (i + 1 < source.size) output.append("// ", 3);
+                runStart = i + 1;
             }
-            else
-                output += ch < 32 && ch != '\t' ? ' ' : ch;
+            else if (ch < 32 && ch != '\t')
+            {
+                if (i > runStart) output.append(source.data + runStart, i - runStart);
+                output.push_back(' ');
+                runStart = i + 1;
+            }
         }
-        if (output.back() == '\\') output += ' ';
-        if (output.back() != '\n') output += '\n';
+        if (runStart < source.size) output.append(source.data + runStart, source.size - runStart);
+        if (output.back() == '\\') output.push_back(' ');
+        if (output.back() != '\n') output.push_back('\n');
     }
 
     void appendFile(std::string &output, const std::string &name, Bytes source)

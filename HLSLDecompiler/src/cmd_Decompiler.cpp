@@ -13,12 +13,16 @@
                      // The DX9 decompiler is more interesting, which is unrelated to this flag.
 #include "util.h"
 #include "shader.h"
+#include <atomic>
 #include <iostream>
+#include <mutex>
+#include <thread>
 
 using namespace std;
 
 FILE *LogFile = stderr; // Log to stderr by default
 bool gLogDebug = false;
+thread_local std::string *gThreadLogBuffer = nullptr;
 
 static void PrintHelp(int argc, char *argv[])
 {
@@ -60,6 +64,12 @@ static void PrintHelp(int argc, char *argv[])
     LogInfo("\t\t\tRun a validation pass after decompilation / disassembly\n");
     LogInfo("  --lenient\n");
     LogInfo("\t\t\tDon't fail shader validation for certain types of section mismatches\n");
+    LogInfo("  -o, --output-dir DIR\n");
+    LogInfo("\t\t\tWrite output files to DIR instead of alongside input files\n");
+    LogInfo("  -r, --recursive\n");
+    LogInfo("\t\t\tRecurse into subdirectories when an input is a directory\n");
+    LogInfo("  -j, --jobs N\n");
+    LogInfo("\t\t\tProcess files with N worker threads (0 = auto, default = 1)\n");
     LogInfo("  -S, --stop-on-failure\n");
     LogInfo("\t\t\tStop processing files if an error occurs\n");
     LogInfo("  -v, --verbose\n");
@@ -78,7 +88,9 @@ struct CMDArgumentCache
 {
     std::vector<std::string> files;
     std::string reflection_reference;
+    std::string output_dir;
     int disassemble_hexdump;
+    int jobs;
     bool decompile;
     bool debug_source;
     bool decompile2;
@@ -92,6 +104,7 @@ struct CMDArgumentCache
     bool validate;
     bool lenient;
     bool stop;
+    bool recursive;
     bool wait_for_debugger;
 };
 static CMDArgumentCache args_cache = {};
@@ -178,6 +191,26 @@ void parse_args(int argc, char *argv[])
             }
             if (!strcmp(arg, "--lenient")) {
                 args_cache.lenient = true;
+                continue;
+            }
+            if (!strcmp(arg, "-o") || !strcmp(arg, "--output-dir")) {
+                if (++i >= argc)
+                    PrintHelp(argc, argv);
+                args_cache.output_dir = argv[i];
+                continue;
+            }
+            if (!strcmp(arg, "-r") || !strcmp(arg, "--recursive")) {
+                args_cache.recursive = true;
+                continue;
+            }
+            if (!strcmp(arg, "-j") || !strcmp(arg, "--jobs")) {
+                if (++i >= argc)
+                    PrintHelp(argc, argv);
+                char *end = nullptr;
+                long val = strtol(argv[i], &end, 10);
+                if (!argv[i][0] || (end && *end) || val < 0)
+                    PrintHelp(argc, argv);
+                args_cache.jobs = static_cast<int>(val);
                 continue;
             }
             if (!strcmp(arg, "-S") || !strcmp(arg, "--stop-on-failure")) {
@@ -519,24 +552,115 @@ static int ReadInput(std::vector<T> *srcData, std::string const *filename)
     return EXIT_SUCCESS;
 }
 
-static int WriteOutput(std::string const *in_filename, char const *extension, std::string const *output)
+struct InputEntry
+{
+    std::string path;
+    std::string relPath;
+};
+
+static bool IsDirectory(const std::string &path)
+{
+    DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static bool EndsWithCSO(const char *name)
+{
+    size_t len = strlen(name);
+    return len >= 4 && !_stricmp(name + len - 4, ".cso");
+}
+
+static void EnsureParentDirs(const std::string &filePath)
+{
+    size_t start = 0;
+    if (filePath.size() >= 2 && filePath[1] == ':') start = 2;
+    for (size_t i = start; i < filePath.size(); ++i)
+    {
+        if (filePath[i] == '\\' || filePath[i] == '/')
+        {
+            if (i == 0 || (i == 2 && filePath[1] == ':')) continue;
+            std::string dir = filePath.substr(0, i);
+            CreateDirectoryA(dir.c_str(), nullptr);
+        }
+    }
+}
+
+static std::string JoinPath(const std::string &base, const std::string &rel)
+{
+    if (base.empty()) return rel;
+    if (rel.empty()) return base;
+    char back = base.back();
+    if (back == '\\' || back == '/') return base + rel;
+    return base + "\\" + rel;
+}
+
+static std::string BaseName(const std::string &path)
+{
+    size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+static void CollectDirFiles(const std::string &root, const std::string &relDir, bool recursive, std::vector<InputEntry> &out)
+{
+    std::string curDir = relDir.empty() ? root : JoinPath(root, relDir);
+    std::string pattern = JoinPath(curDir, "*");
+    WIN32_FIND_DATAA fd = {};
+    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        LogInfo("    Cannot enumerate directory: %s\n", curDir.c_str());
+        return;
+    }
+    do
+    {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        std::string rel = relDir.empty() ? std::string(fd.cFileName) : JoinPath(relDir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (recursive) CollectDirFiles(root, rel, true, out);
+        }
+        else if (EndsWithCSO(fd.cFileName))
+        {
+            out.push_back({ JoinPath(root, rel), rel });
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static std::vector<InputEntry> ExpandInputs(const std::vector<std::string> &inputs, bool recursive)
+{
+    std::vector<InputEntry> entries;
+    for (const std::string &p : inputs)
+    {
+        std::string trimmed = p;
+        while (trimmed.size() > 1 && (trimmed.back() == '\\' || trimmed.back() == '/'))
+        {
+            if (trimmed.size() == 3 && trimmed[1] == ':') break;
+            trimmed.pop_back();
+        }
+        if (IsDirectory(trimmed))
+            CollectDirFiles(trimmed, "", recursive, entries);
+        else
+            entries.push_back({ p, BaseName(p) });
+    }
+    return entries;
+}
+
+static int WriteOutput(InputEntry const *entry, char const *extension, std::string const *output)
 {
 	FILE *fp;
 
-	// TODO: Use 3DMigoto style filenames when possible, but remember we
-	// have no guarantee that the input filename is already in a form that
-	// 3DMigoto can understand, and we should not assume as such. Maybe
-	// make it an option.
-	//
-	// TODO: Handle writing to stdout for use in a pipeline
-
 	// Also handles the case where the file has no extension (well, unless
 	// some fool does foo.bar\baz):
-	size_t dot = in_filename->rfind('.');
-	size_t slash = in_filename->find_last_of("/\\");
+	std::string targetBase = args_cache.output_dir.empty()
+		? entry->path
+		: JoinPath(args_cache.output_dir, entry->relPath);
+	size_t dot = targetBase.rfind('.');
+	size_t slash = targetBase.find_last_of("/\\");
 	if (slash != string::npos && dot < slash) dot = string::npos;
-	std::string out_filename = in_filename->substr(0, dot) + extension;
-	if (!_stricmp(out_filename.c_str(), in_filename->c_str())) out_filename = *in_filename + extension;
+	std::string out_filename = targetBase.substr(0, dot) + extension;
+	if (!_stricmp(out_filename.c_str(), entry->path.c_str())) out_filename = targetBase + extension;
+	if (!args_cache.output_dir.empty()) EnsureParentDirs(out_filename);
 	LogInfo("  -> %s\n", out_filename.c_str());
 
 	fopen_s(&fp, out_filename.c_str(), "wb");
@@ -552,8 +676,9 @@ static int WriteOutput(std::string const *in_filename, char const *extension, st
 	return EXIT_SUCCESS;
 }
 
-static int process(std::string const *filename)
+static int process(InputEntry const *entry)
 {
+    std::string const *filename = &entry->path;
     HRESULT hret;
     std::string output;
     std::vector<char> srcData;
@@ -570,7 +695,7 @@ static int process(std::string const *filename)
         {
             if (validate_assembly(&output, &srcData)) return EXIT_FAILURE;
         }
-        if (WriteOutput(filename, ".msasm", &output)) return EXIT_FAILURE;
+        if (WriteOutput(entry, ".msasm", &output)) return EXIT_FAILURE;
     }
 
     if (args_cache.disassemble_flugan || args_cache.disassemble_hexdump || args_cache.disassemble_46)
@@ -586,7 +711,7 @@ static int process(std::string const *filename)
             // TODO: Validate signature parsing instead of binary identical files
         }
 
-        if (WriteOutput(filename, ".asm", &output)) return EXIT_FAILURE;
+        if (WriteOutput(entry, ".asm", &output)) return EXIT_FAILURE;
     }
 
     if (args_cache.assemble)
@@ -604,13 +729,9 @@ static int process(std::string const *filename)
             new_bytecode = AssembleFluganWithOptionalSignatureParsing(&srcData, false, &refData);
         }
 
-        // TODO:
-        // if (args.validate)
-        // disassemble again and perform fuzzy compare
-
         output = std::string(new_bytecode.begin(), new_bytecode.end());
         LogInfo("Shader assembly bytes: %llu\n", output.size());
-        if (WriteOutput(filename, ".bin", &output)) return EXIT_FAILURE;
+        if (WriteOutput(entry, ".bin", &output)) return EXIT_FAILURE;
     }
 
     if (args_cache.decompile)
@@ -625,7 +746,7 @@ static int process(std::string const *filename)
             if (validate_hlsl(&output, &model)) return EXIT_FAILURE;
         }
 
-        if (WriteOutput(filename, ".hlsl", &output)) return EXIT_FAILURE;
+        if (WriteOutput(entry, ".hlsl", &output)) return EXIT_FAILURE;
     }
 
     if (args_cache.decompile2)
@@ -651,7 +772,7 @@ static int process(std::string const *filename)
             if (validate_hlsl(&output, &model)) return EXIT_FAILURE;
         }
 
-        if (WriteOutput(filename, ".hlsl", &output)) return EXIT_FAILURE;
+        if (WriteOutput(entry, ".hlsl", &output)) return EXIT_FAILURE;
     }
 
     return EXIT_SUCCESS;
@@ -665,13 +786,12 @@ int main(int argc, char *argv[])
 {
     int rc = EXIT_SUCCESS;
 
+    args_cache.jobs = 1;
     parse_args(argc, argv);
     // Keep unattended decompilation failures out of Windows modal error dialogs.
     if (!args_cache.wait_for_debugger)
         SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 
-    //std::cout << "Press Enter to exit...";
-    //std::cin.get(); // Waits for Enter key
     if (args_cache.wait_for_debugger)
     {
         std::cout << "PID: " << GetCurrentProcessId() << "\n";
@@ -679,23 +799,84 @@ int main(int argc, char *argv[])
         std::cin.get(); // Wait until you attach
     }
 
-    //char* fake = "-D \"Material_0xB1DBF089.ps_5_0.cso\"";
-    //argv[0] = fake;
-
-    for (string const &filename : args_cache.files)
+    std::vector<InputEntry> entries = ExpandInputs(args_cache.files, args_cache.recursive);
+    if (entries.empty())
     {
-        try
+        LogInfo("\n*** No input files found ***\n");
+        if (args_cache.wait_for_debugger) std::cin.get();
+        return EXIT_FAILURE;
+    }
+
+    unsigned int numJobs = args_cache.jobs == 0
+        ? std::thread::hardware_concurrency()
+        : static_cast<unsigned int>(args_cache.jobs);
+    if (numJobs == 0) numJobs = 1;
+
+    if (numJobs > 1 && entries.size() > 1)
+    {
+        size_t workerCount = (std::min)(static_cast<size_t>(numJobs), entries.size());
+        std::atomic<size_t> nextIndex(0);
+        std::atomic<bool> stopRequested(false);
+        std::atomic<bool> anyError(false);
+        std::mutex logMutex;
+
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (size_t w = 0; w < workerCount; ++w)
         {
-            rc = process(&filename) || rc;
-        } catch (const exception & e)
-        {
-            LogInfo("\n*** UNHANDLED EXCEPTION: %s\n", e.what());
-            rc = EXIT_FAILURE;
+            workers.emplace_back([&]() {
+                std::string localLog;
+                while (!stopRequested.load(std::memory_order_relaxed))
+                {
+                    size_t idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= entries.size()) break;
+                    localLog.clear();
+                    gThreadLogBuffer = &localLog;
+                    int fileRc = EXIT_SUCCESS;
+                    try
+                    {
+                        fileRc = process(&entries[idx]);
+                    }
+                    catch (const exception &e)
+                    {
+                        LogInfo("\n*** UNHANDLED EXCEPTION: %s\n", e.what());
+                        fileRc = EXIT_FAILURE;
+                    }
+                    gThreadLogBuffer = nullptr;
+                    if (fileRc)
+                    {
+                        anyError.store(true, std::memory_order_relaxed);
+                        if (args_cache.stop) stopRequested.store(true, std::memory_order_relaxed);
+                    }
+                    if (!localLog.empty() && LogFile)
+                    {
+                        std::lock_guard<std::mutex> lock(logMutex);
+                        fwrite(localLog.data(), 1, localLog.size(), LogFile);
+                    }
+                }
+            });
         }
-        if (rc && args_cache.stop)
+        for (auto &t : workers) t.join();
+        if (anyError.load(std::memory_order_relaxed)) rc = EXIT_FAILURE;
+    }
+    else
+    {
+        for (InputEntry const &entry : entries)
         {
-            if (args_cache.wait_for_debugger) std::cin.get(); // Wait until you attach
-            return rc;
+            try
+            {
+                rc = process(&entry) || rc;
+            }
+            catch (const exception &e)
+            {
+                LogInfo("\n*** UNHANDLED EXCEPTION: %s\n", e.what());
+                rc = EXIT_FAILURE;
+            }
+            if (rc && args_cache.stop)
+            {
+                if (args_cache.wait_for_debugger) std::cin.get();
+                return rc;
+            }
         }
     }
 

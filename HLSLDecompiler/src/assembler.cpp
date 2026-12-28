@@ -15,7 +15,7 @@ using namespace std;
 // for sscanf_s convinience. Explanation in DecompileHLSL.cpp
 #define UCOUNTOF(...) (unsigned)_countof(__VA_ARGS__)
 
-static unordered_map<string, vector<DWORD>> codeBin;
+static thread_local unordered_map<string, vector<DWORD>> codeBin;
 
 static DWORD strToDWORD(string s)
 {

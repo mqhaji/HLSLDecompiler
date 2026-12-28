@@ -21,6 +21,8 @@ cd bin/Release
 
 `-D` writes an `.hlsl` file alongside each input. Add `-V` to recompile the generated code with FXC at both optimization levels 0 and 3 before writing it. A successful compile does not guarantee identical rendering. `--wait-for-debugger` pauses for Enter before and after processing.
 
+For batch processing, pass a directory (optionally with `-r` / `--recursive` to include subdirectories), `-o DIR` / `--output-dir DIR` to write outputs into a separate directory tree, and `-j N` / `--jobs N` to process files in parallel (`0` uses all hardware threads).
+
 # Names and embedded source
 The decompiler uses reflected constant buffer, texture and sampler names when available. If a name needs to change, for example when a sampler and texture share a name or a name starts with `$`, a comment records the original spelling. Stripped bindings use generated names.
 

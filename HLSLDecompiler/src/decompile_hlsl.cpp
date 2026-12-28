@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <vector>
 #include <set>
+#include <unordered_set>
 #include <algorithm>
 #include <bitset>
 
@@ -249,10 +250,19 @@ public:
 
 	void RestoreBindings(string &output) const
 	{
-		size_t pos = 0;
-		while ((pos = output.find(" : register(", pos)) != string::npos)
+		size_t limit = output.find("void main(");
+		if (limit == string::npos) limit = output.size();
+		size_t first = output.find(" : register(");
+		if (first == string::npos || first >= limit) return;
+
+		string out;
+		out.reserve(output.size() + 256);
+		size_t cursor = 0;
+		size_t pos = first;
+		while (pos != string::npos && pos < limit)
 		{
 			size_t end = output.find(')', pos);
+			if (end == string::npos || end >= limit) break;
 			string key = output.substr(pos + 12, end - pos - 12);
 			if (!ranges.count(key)) throw runtime_error("Undeclared SM5.1 binding " + key);
 			const auto &range = ranges.at(key);
@@ -261,13 +271,23 @@ public:
 			if (range.array())
 			{
 				string count = range.last == UINT32_MAX ? "" : to_string(range.last - range.first + 1);
-				binding = "[" + count + "] : register(" + binding;
-				output.replace(pos, end - pos, binding);
+				out.append(output, cursor, pos - cursor);
+				out += "[";
+				out += count;
+				out += "] : register(";
+				out += binding;
+				cursor = end;
 			}
 			else
-				output.replace(pos + 12, end - pos - 12, binding);
-			pos += binding.size();
+			{
+				out.append(output, cursor, (pos + 12) - cursor);
+				out += binding;
+				cursor = end;
+			}
+			pos = output.find(" : register(", end);
 		}
+		out.append(output, cursor, output.size() - cursor);
+		output.swap(out);
 	}
 
 	map<string, string> mStructuredBufferTypes;
@@ -3890,9 +3910,25 @@ public:
 	// merging two branches. Track per-(register, lane) value kind and liveness so
 	// only registers with raw/integer payloads live across merges are promoted.
 	set<string> nativeUintInputs;
-	set<unsigned> wordTemps;
+	vector<uint8_t> wordTempTable;
+	bool hasWordTemps = false;
 	vector<bool> movcNeedsBits;
 	size_t currentInstIndex = 0;
+
+	bool isWordTemp(unsigned reg) const
+	{
+		return reg < wordTempTable.size() && wordTempTable[reg] != 0;
+	}
+
+	void markWordTemp(unsigned reg)
+	{
+		if (reg >= wordTempTable.size()) wordTempTable.resize(reg + 1, 0);
+		if (!wordTempTable[reg])
+		{
+			wordTempTable[reg] = 1;
+			hasWordTemps = true;
+		}
+	}
 
 	bool isNativeUintInput(const string &expr) const
 	{
@@ -4063,14 +4099,14 @@ public:
 		}
 	}
 
-	static void markOperandUsed(const Operand &op, uint8_t dstMask, vector<uint8_t> &used)
+	static void markOperandUsed(const Operand &op, uint8_t dstMask, uint8_t *usedRow, uint32_t numTemps)
 	{
-		if (op.eType == OPERAND_TYPE_TEMP && op.ui32RegisterNumber < used.size())
-			used[op.ui32RegisterNumber] |= srcLaneMask(op, dstMask);
+		if (op.eType == OPERAND_TYPE_TEMP && op.ui32RegisterNumber < numTemps)
+			usedRow[op.ui32RegisterNumber] |= srcLaneMask(op, dstMask);
 		for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
 		{
 			if (op.psSubOperand[s] != nullptr)
-				markOperandUsed(*op.psSubOperand[s], 0xFu, used);
+				markOperandUsed(*op.psSubOperand[s], 0xFu, usedRow, numTemps);
 		}
 	}
 
@@ -4079,7 +4115,7 @@ public:
 		const Operand &op,
 		uint8_t dstMask,
 		const vector<uint8_t> &rawMask,
-		const set<pair<uint32_t, uint32_t>> &intCbufferSlots) const
+		const unordered_set<uint64_t> &intCbufferSlots) const
 	{
 		switch (op.eType)
 		{
@@ -4129,9 +4165,8 @@ public:
 			{
 				if (op.eIndexRep[1] != OPERAND_INDEX_IMMEDIATE32 || op.psSubOperand[1] != nullptr)
 					return true;
-				const uint32_t cbSlot = op.aui32ArraySizes[0];
-				const uint32_t vecIdx = op.aui32ArraySizes[1];
-				return intCbufferSlots.count(make_pair(cbSlot, vecIdx)) != 0;
+				const uint64_t key = (static_cast<uint64_t>(op.aui32ArraySizes[0]) << 32) | op.aui32ArraySizes[1];
+				return intCbufferSlots.count(key) != 0;
 			}
 			case OPERAND_TYPE_INDEXABLE_TEMP:
 			case OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY:
@@ -4156,7 +4191,8 @@ public:
 
 	void AnalyzeTempRegisters(const Shader *shader, const vector<Instruction> &code)
 	{
-		wordTemps.clear();
+		wordTempTable.clear();
+		hasWordTemps = false;
 		movcNeedsBits.assign(code.size(), false);
 		const size_t n = code.size();
 		if (n == 0) return;
@@ -4179,8 +4215,10 @@ public:
 			for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
 				growForOperand(inst.asOperands[k]);
 
+		wordTempTable.assign(numTemps, 0);
+
 		// Pre-scan cbuffer vec4 slots that hold integers/bools (via reflection or usage).
-		set<pair<uint32_t, uint32_t>> intCbufferSlots;
+		unordered_set<uint64_t> intCbufferSlots;
 		if (shader->sInfo && shader->sInfo->psResourceBindings && shader->sInfo->psConstantBuffers)
 		{
 			for (uint32_t b = 0; b < shader->sInfo->ui32NumResourceBindings; ++b)
@@ -4197,7 +4235,7 @@ public:
 						const uint32_t firstVec = var.ui32StartOffset / 16u;
 						const uint32_t lastVec = (var.ui32StartOffset + var.ui32Size - 1u) / 16u;
 						for (uint32_t v = firstVec; v <= lastVec; ++v)
-							intCbufferSlots.insert(make_pair(rb.ui32BindPoint, v));
+							intCbufferSlots.insert((static_cast<uint64_t>(rb.ui32BindPoint) << 32) | v);
 					}
 					break;
 				}
@@ -4210,7 +4248,7 @@ public:
 			{
 				const Operand &op = inst.asOperands[k];
 				if (op.eType == OPERAND_TYPE_CONSTANT_BUFFER && op.eIndexRep[1] == OPERAND_INDEX_IMMEDIATE32)
-					intCbufferSlots.insert(make_pair(op.aui32ArraySizes[0], op.aui32ArraySizes[1]));
+					intCbufferSlots.insert((static_cast<uint64_t>(op.aui32ArraySizes[0]) << 32) | op.aui32ArraySizes[1]);
 			}
 		}
 
@@ -4361,18 +4399,21 @@ public:
 			}
 		}
 
-		// Compute per-instruction used and killed lane masks.
-		vector<vector<uint8_t>> used(n, vector<uint8_t>(numTemps, 0));
-		vector<vector<uint8_t>> killed(n, vector<uint8_t>(numTemps, 0));
+		// Compute per-instruction used and killed lane masks in flat contiguous buffers.
+		const size_t stride = numTemps;
+		vector<uint8_t> used(n * stride, 0);
+		vector<uint8_t> killed(n * stride, 0);
 		for (size_t i = 0; i < n; ++i)
 		{
 			const auto &inst = code[i];
 			const auto op = inst.eOpcode;
 			if (op == OPCODE_CUSTOMDATA || op == OPCODE_NOP) continue;
+			uint8_t *usedRow = stride ? &used[i * stride] : nullptr;
+			uint8_t *killedRow = stride ? &killed[i * stride] : nullptr;
 			if (isNonWritingOpcode(op))
 			{
 				for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
-					markOperandUsed(inst.asOperands[k], 0xFu, used[i]);
+					markOperandUsed(inst.asOperands[k], 0xFu, usedRow, numTemps);
 				continue;
 			}
 			const uint32_t firstSrc = isTwoDestOpcode(op) ? 2u : 1u;
@@ -4383,44 +4424,49 @@ public:
 				if (dst.eType == OPERAND_TYPE_TEMP && dst.ui32RegisterNumber < numTemps)
 				{
 					const uint8_t m = destLaneMask(dst);
-					killed[i][dst.ui32RegisterNumber] |= m;
+					killedRow[dst.ui32RegisterNumber] |= m;
 					if (d == 0) dmask = m;
 				}
 				// Dynamic index inside destination operand (e.g., o[r0.x], x0[r0.x]) is a read.
 				for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
 					if (dst.psSubOperand[s] != nullptr)
-						markOperandUsed(*dst.psSubOperand[s], 0xFu, used[i]);
+						markOperandUsed(*dst.psSubOperand[s], 0xFu, usedRow, numTemps);
 			}
 			if (op == OPCODE_DP2) dmask = 0x3u;
 			else if (op == OPCODE_DP3) dmask = 0x7u;
 			else if (op == OPCODE_DP4) dmask = 0xFu;
 			for (uint32_t k = firstSrc; k < inst.ui32NumOperands; ++k)
 			{
-				const uint8_t maskForOp = (op == OPCODE_MOVC && k == 1) ? dmask : dmask;
-				markOperandUsed(inst.asOperands[k], maskForOp, used[i]);
+				markOperandUsed(inst.asOperands[k], dmask, usedRow, numTemps);
 			}
 		}
 
 		// Backward liveness fixed point.
-		vector<vector<uint8_t>> liveBefore(n, vector<uint8_t>(numTemps, 0));
-		vector<vector<uint8_t>> liveAfter(n, vector<uint8_t>(numTemps, 0));
-		bool liveChanged = true;
+		vector<uint8_t> liveBefore(n * stride, 0);
+		vector<uint8_t> liveAfter(n * stride, 0);
+		bool liveChanged = stride > 0;
 		for (int iter = 0; iter < 32 && liveChanged; ++iter)
 		{
 			liveChanged = false;
 			for (size_t i = n; i-- > 0;)
 			{
+				const size_t rowOff = i * stride;
+				uint8_t *afterRow = &liveAfter[rowOff];
+				uint8_t *beforeRow = &liveBefore[rowOff];
+				const uint8_t *killedRow = &killed[rowOff];
+				const uint8_t *usedRow = &used[rowOff];
 				for (size_t s : succ[i])
 				{
+					const uint8_t *succBefore = &liveBefore[s * stride];
 					for (uint32_t r = 0; r < numTemps; ++r)
-						liveAfter[i][r] |= liveBefore[s][r];
+						afterRow[r] |= succBefore[r];
 				}
 				for (uint32_t r = 0; r < numTemps; ++r)
 				{
-					uint8_t nb = static_cast<uint8_t>((liveAfter[i][r] & ~killed[i][r]) | used[i][r]);
-					if (nb != liveBefore[i][r])
+					uint8_t nb = static_cast<uint8_t>((afterRow[r] & ~killedRow[r]) | usedRow[r]);
+					if (nb != beforeRow[r])
 					{
-						liveBefore[i][r] = nb;
+						beforeRow[r] = nb;
 						liveChanged = true;
 					}
 				}
@@ -4428,8 +4474,9 @@ public:
 		}
 
 		// Forward value-kind pass (iterated until loop headers converge).
-		vector<vector<uint8_t>> loopEntryRaw(blocks.size(), vector<uint8_t>(numTemps, 0));
+		vector<uint8_t> loopEntryRaw(blocks.size() * stride, 0);
 		vector<pair<uint32_t, uint32_t>> rawCopyEdges;
+		vector<uint8_t> merged(numTemps, 0);
 		bool rawChanged = true;
 		for (int iter = 0; iter < 16 && rawChanged; ++iter)
 		{
@@ -4449,10 +4496,12 @@ public:
 			vector<Frame> stack;
 
 			auto promoteMerge = [&](const vector<uint8_t> &mergedRaw, const vector<uint8_t> &writtenRaw, size_t atInst) {
+				if (!stride) return;
+				const uint8_t *afterRow = &liveAfter[atInst * stride];
 				for (uint32_t r = 0; r < numTemps; ++r)
 				{
-					if ((mergedRaw[r] & liveAfter[atInst][r] & writtenRaw[r]) != 0)
-						wordTemps.insert(r);
+					if ((mergedRaw[r] & afterRow[r] & writtenRaw[r]) != 0)
+						markWordTemp(r);
 				}
 			};
 			auto propagateWritten = [&](const vector<uint8_t> &childWritten) {
@@ -4476,10 +4525,11 @@ public:
 					f.entryRaw = rawMask;
 					f.branchAccumRaw.assign(numTemps, 0);
 					f.writtenRaw.assign(numTemps, 0);
-					if (op == OPCODE_LOOP && id < blocks.size())
+					if (op == OPCODE_LOOP && id < blocks.size() && stride)
 					{
+						const uint8_t *loopRow = &loopEntryRaw[id * stride];
 						for (uint32_t r = 0; r < numTemps; ++r)
-							rawMask[r] |= loopEntryRaw[id][r];
+							rawMask[r] |= loopRow[r];
 						f.entryRaw = rawMask;
 					}
 					stack.push_back(std::move(f));
@@ -4525,14 +4575,15 @@ public:
 				{
 					for (auto it = stack.rbegin(); it != stack.rend(); ++it)
 					{
-						if (it->blockId < blocks.size() && blocks[it->blockId].kind == OPCODE_LOOP)
+						if (it->blockId < blocks.size() && blocks[it->blockId].kind == OPCODE_LOOP && stride)
 						{
+							uint8_t *loopRow = &loopEntryRaw[it->blockId * stride];
 							for (uint32_t r = 0; r < numTemps; ++r)
 							{
-								uint8_t next = static_cast<uint8_t>(loopEntryRaw[it->blockId][r] | rawMask[r]);
-								if (next != loopEntryRaw[it->blockId][r])
+								uint8_t next = static_cast<uint8_t>(loopRow[r] | rawMask[r]);
+								if (next != loopRow[r])
 								{
-									loopEntryRaw[it->blockId][r] = next;
+									loopRow[r] = next;
 									rawChanged = true;
 								}
 							}
@@ -4545,11 +4596,10 @@ public:
 				{
 					Frame f = std::move(stack.back());
 					stack.pop_back();
-					vector<uint8_t> merged(numTemps, 0);
 					for (uint32_t r = 0; r < numTemps; ++r)
 						merged[r] = static_cast<uint8_t>(rawMask[r] | (f.hasElse ? f.branchAccumRaw[r] : f.entryRaw[r]));
 					promoteMerge(merged, f.writtenRaw, i);
-					rawMask = std::move(merged);
+					rawMask = merged;
 					propagateWritten(f.writtenRaw);
 					continue;
 				}
@@ -4558,11 +4608,10 @@ public:
 					Frame f = std::move(stack.back());
 					stack.pop_back();
 					const bool hasDefault = f.blockId < blocks.size() && blocks[f.blockId].hasDefault;
-					vector<uint8_t> merged(numTemps, 0);
 					for (uint32_t r = 0; r < numTemps; ++r)
 						merged[r] = static_cast<uint8_t>(rawMask[r] | (f.hasExit ? f.branchAccumRaw[r] : 0u) | (hasDefault ? 0u : f.entryRaw[r]));
 					promoteMerge(merged, f.writtenRaw, i);
-					rawMask = std::move(merged);
+					rawMask = merged;
 					propagateWritten(f.writtenRaw);
 					continue;
 				}
@@ -4570,30 +4619,36 @@ public:
 				{
 					Frame f = std::move(stack.back());
 					stack.pop_back();
-					if (f.blockId < blocks.size())
+					if (f.blockId < blocks.size() && stride)
 					{
+						uint8_t *loopRow = &loopEntryRaw[f.blockId * stride];
 						for (uint32_t r = 0; r < numTemps; ++r)
 						{
-							uint8_t next = static_cast<uint8_t>(loopEntryRaw[f.blockId][r] | rawMask[r]);
-							if (next != loopEntryRaw[f.blockId][r])
+							uint8_t next = static_cast<uint8_t>(loopRow[r] | rawMask[r]);
+							if (next != loopRow[r])
 							{
-								loopEntryRaw[f.blockId][r] = next;
+								loopRow[r] = next;
 								rawChanged = true;
 							}
 						}
 					}
-					vector<uint8_t> merged(numTemps, 0);
 					for (uint32_t r = 0; r < numTemps; ++r)
 						merged[r] = static_cast<uint8_t>(rawMask[r] | f.entryRaw[r] | (f.hasExit ? f.branchAccumRaw[r] : 0u));
-					for (uint32_t r = 0; r < numTemps; ++r)
+					if (stride)
 					{
-						uint8_t live = liveAfter[i][r];
-						if (f.blockId < blocks.size() && blocks[f.blockId].start + 1 < n)
-							live |= liveBefore[blocks[f.blockId].start + 1][r];
-						if ((merged[r] & f.writtenRaw[r] & live) != 0)
-							wordTemps.insert(r);
+						const uint8_t *afterRow = &liveAfter[i * stride];
+						const uint8_t *headerRow = (f.blockId < blocks.size() && blocks[f.blockId].start + 1 < n)
+							? &liveBefore[(blocks[f.blockId].start + 1) * stride]
+							: nullptr;
+						for (uint32_t r = 0; r < numTemps; ++r)
+						{
+							uint8_t live = afterRow[r];
+							if (headerRow) live |= headerRow[r];
+							if ((merged[r] & f.writtenRaw[r] & live) != 0)
+								markWordTemp(r);
+						}
 					}
-					rawMask = std::move(merged);
+					rawMask = merged;
 					propagateWritten(f.writtenRaw);
 					continue;
 				}
@@ -4602,7 +4657,7 @@ public:
 				if (op == OPCODE_AND && inst.ui32NumOperands >= 3 && inst.asOperands[0].eType == OPERAND_TYPE_TEMP &&
 					(hasSignMask(inst.asOperands[1]) || hasSignMask(inst.asOperands[2])))
 				{
-					wordTemps.insert(inst.asOperands[0].ui32RegisterNumber);
+					markWordTemp(inst.asOperands[0].ui32RegisterNumber);
 				}
 
 				if (isNonWritingOpcode(op) || inst.ui32NumOperands == 0) continue;
@@ -4676,10 +4731,40 @@ public:
 			edgeChanged = false;
 			for (const auto &edge : rawCopyEdges)
 			{
-				if (wordTemps.count(edge.first) && wordTemps.insert(edge.second).second)
+				if (isWordTemp(edge.first) && !isWordTemp(edge.second))
+				{
+					markWordTemp(edge.second);
 					edgeChanged = true;
+				}
 			}
 		}
+	}
+
+	static unsigned parseRegNumber(const char *digits, size_t *endOffset = nullptr)
+	{
+		unsigned reg = 0;
+		size_t k = 0;
+		while (isdigit((unsigned char)digits[k]))
+		{
+			reg = reg * 10u + static_cast<unsigned>(digits[k] - '0');
+			++k;
+		}
+		if (endOffset) *endOffset = k;
+		return reg;
+	}
+
+	bool lineReferencesWordTemp(const char *line) const
+	{
+		for (const char *p = line; *p; ++p)
+		{
+			if (*p != 'r' || !isdigit((unsigned char)p[1])) continue;
+			if (p != line && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')) continue;
+			size_t len = 0;
+			unsigned reg = parseRegNumber(p + 1, &len);
+			if (p[1 + len] == '.' && isWordTemp(reg)) return true;
+			p += len;
+		}
+		return false;
 	}
 
 	// The other emitters express register reads as floats by default. At a
@@ -4695,8 +4780,9 @@ public:
 		return string::npos;
 	}
 
-	string FormatWordTemps(string line) const
+	string FormatWordTemps(const char *rawLine) const
 	{
+		string line(rawLine);
 		size_t first = line.find_first_not_of(" \t");
 		size_t assignment = string::npos;
 		size_t width = 0;
@@ -4704,8 +4790,10 @@ public:
 		{
 			if (i + 1 >= line.size() || !isdigit((unsigned char)line[i + 1])) continue;
 			if (i && (isalnum((unsigned char)line[i - 1]) || line[i - 1] == '_' || line[i - 1] == '.')) continue;
-			size_t dot = line.find_first_not_of("0123456789", i + 1);
-			if (dot == string::npos || line[dot] != '.' || !wordTemps.count(atoi(line.c_str() + i + 1))) continue;
+			size_t digits = 0;
+			unsigned reg = parseRegNumber(line.c_str() + i + 1, &digits);
+			size_t dot = i + 1 + digits;
+			if (dot >= line.size() || line[dot] != '.' || !isWordTemp(reg)) continue;
 			size_t end = line.find_first_not_of("xyzw", dot + 1);
 			if (end == string::npos || end == dot + 1) continue;
 			if (i == first && line.compare(end, 3, " = ") == 0)
@@ -4751,7 +4839,7 @@ public:
 	void appendOutput(const char* line)
 	{
 		string formatted;
-		if (!wordTemps.empty())
+		if (hasWordTemps && lineReferencesWordTemp(line))
 		{
 			formatted = FormatWordTemps(line);
 			line = formatted.c_str();
@@ -4764,7 +4852,7 @@ public:
 			if (eq != string::npos)
 			{
 				string dst = assignment.substr(2, eq - 2);
-				bool word = dst[0] == 'r' && wordTemps.count(atoi(dst.c_str() + 1));
+				bool word = dst[0] == 'r' && isdigit((unsigned char)dst[1]) && isWordTemp(parseRegNumber(dst.c_str() + 1));
 				string type = (word ? "uint" : "float") + swizCount(dst.c_str());
 				formatted = "  { precise " + type + " _exact = " + assignment.substr(eq + 3, assignment.size() - eq - 4)
 					+ " " + dst + " = _exact; }\n";
@@ -5805,7 +5893,7 @@ public:
 				string floats, words;
 				for (int i = 0; i < numTemps; ++i)
 				{
-					string &names = wordTemps.count(i) ? words : floats;
+					string &names = isWordTemp(static_cast<unsigned>(i)) ? words : floats;
 					if (!names.empty()) names += ",";
 					names += "r" + to_string(i);
 					if (initialize) names += " = 0";
@@ -6957,7 +7045,7 @@ public:
 							strcpy_s(op13, op3);
 							applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
 							applySwizzle(op2, fixImm(op13, instr->asOperands[2]));
-							if (wordTemps.empty() && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
+							if (!hasWordTemps && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
 							{
 								sprintf(buffer, "  sincos(%s, %s, %s);\n", ci(op3).c_str(), writeTarget(op1), writeTarget(op2));
 								appendOutput(buffer);
@@ -7810,7 +7898,7 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 	Decompiler d;
 
 	d.mCodeStartPos = 0;
-	d.mOutput.reserve(16 * 1024);
+	d.mOutput.reserve((std::max)(size_t(16 * 1024), params.decompiledSize));
 	d.mErrorOccurred = false;
 	d.mShaderType = "unknown";
 	d.mPatched = false;
@@ -7889,8 +7977,17 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		// These factors multiply to 1 modulo 2^32. FXC folds them away after range analysis.
 		if (output.find("asfloatbits(") != string::npos)
 			helpers += "#define asfloatbits(value) asfloat((asuint(value) * 3u) * 0xaaaaaaabu)\n";
-		if (!helpers.empty()) output.insert(0, helpers + "\n");
-		if (!d.bindingAliases.empty()) output.insert(0, d.bindingAliases + "\n");
+		string prefix;
+		if (!d.bindingAliases.empty()) { prefix += d.bindingAliases; prefix += '\n'; }
+		if (!helpers.empty()) { prefix += helpers; prefix += '\n'; }
+		if (!prefix.empty())
+		{
+			string combined;
+			combined.reserve(prefix.size() + output.size());
+			combined += prefix;
+			combined += output;
+			return combined;
+		}
 		return output;
 	}
 	catch (const std::exception &e)
