@@ -3868,6 +3868,27 @@ public:
 		appendOutput("  }\n");
 	}
 
+	void writeDoublePairs(char *dstText, const Operand &dst, const vector<string> &exprs)
+	{
+		if (exprs.size() == 1)
+		{
+			writeDoublePair(dstText, dst, 0, exprs[0]);
+			return;
+		}
+		string base(dstText);
+		size_t dot = base.rfind('.');
+		if (dot != string::npos) base.resize(dot);
+		string target = base + ".xyzw";
+		char targetBuf[opcodeSize];
+		strcpy_s(targetBuf, target.c_str());
+		appendOutput("  {\n");
+		appendOutput("  uint _dlo0, _dhi0, _dlo1, _dhi1;\n");
+		appendOutput(("  asuint(" + exprs[0] + ", _dlo0, _dhi0);\n").c_str());
+		appendOutput(("  asuint(" + exprs[1] + ", _dlo1, _dhi1);\n").c_str());
+		appendOutput(("  " + string(writeTarget(targetBuf)) + " = asfloatbits(uint4(_dlo0, _dhi0, _dlo1, _dhi1));\n").c_str());
+		appendOutput("  }\n");
+	}
+
 	string resourceSwizzle(char *resource)
 	{
 		applySwizzle(op1, resource);
@@ -9458,6 +9479,7 @@ public:
 						remapTarget(op1);
 						removeBoolean(op1);
 						const int pairs = doublePairCount(instr->asOperands[0]);
+						vector<string> exprs;
 						for (int p = 0; p < pairs; ++p)
 						{
 							const int slot = doubleDstPairSlot(instr->asOperands[0], p);
@@ -9474,8 +9496,9 @@ public:
 								case OPCODE_DMIN: expr = "min(" + a + ", " + readDoublePair(instr->asOperands[2], op3, slot) + ")"; break;
 								case OPCODE_DFMA: expr = "fma(" + a + ", " + readDoublePair(instr->asOperands[2], op3, slot) + ", " + readDoublePair(instr->asOperands[3], op4, slot) + ")"; break;
 							}
-							writeDoublePair(op1, instr->asOperands[0], p, expr);
+							exprs.push_back(expr);
 						}
+						writeDoublePairs(op1, instr->asOperands[0], exprs);
 						break;
 					}
 
@@ -9485,6 +9508,7 @@ public:
 						removeBoolean(op1);
 						const int pairs = doublePairCount(instr->asOperands[0]);
 						static const char *condMasks[2] = { ".x", ".y" };
+						vector<string> exprs;
 						for (int p = 0; p < pairs; ++p)
 						{
 							const int slot = doubleDstPairSlot(instr->asOperands[0], p);
@@ -9492,8 +9516,9 @@ public:
 							applySwizzle(condMasks[slot], fixImm(op12, instr->asOperands[1], true), true);
 							string a = readDoublePair(instr->asOperands[2], op3, slot);
 							string b = readDoublePair(instr->asOperands[3], op4, slot);
-							writeDoublePair(op1, instr->asOperands[0], p, "(asuint(" + ci(op12) + ") ? " + a + " : " + b + ")");
+							exprs.push_back("(asuint(" + ci(op12) + ") ? " + a + " : " + b + ")");
 						}
+						writeDoublePairs(op1, instr->asOperands[0], exprs);
 						break;
 					}
 
@@ -9563,14 +9588,16 @@ public:
 						static const char *srcMasks[2] = { ".x", ".y" };
 						const bool isInt = instr->eOpcode == OPCODE_ITOD;
 						const bool isUint = instr->eOpcode == OPCODE_UTOD;
+						vector<string> exprs;
 						for (int p = 0; p < pairs; ++p)
 						{
 							const int slot = doubleDstPairSlot(instr->asOperands[0], p);
 							strcpy_s(op12, op2);
 							applySwizzle(srcMasks[slot], fixImm(op12, instr->asOperands[1], isInt || isUint), isInt || isUint);
 							string srcVal = isInt ? ci(convertToInt(op12)) : isUint ? ci(convertToUInt(op12)) : ci(op12);
-							writeDoublePair(op1, instr->asOperands[0], p, "(double)(" + srcVal + ")");
+							exprs.push_back("(double)(" + srcVal + ")");
 						}
+						writeDoublePairs(op1, instr->asOperands[0], exprs);
 						break;
 					}
 

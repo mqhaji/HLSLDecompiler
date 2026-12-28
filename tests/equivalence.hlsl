@@ -867,4 +867,159 @@ void eq_subroutine_call(uint3 tid : SV_DispatchThreadID)
     }
     subOut[tid.x] = r;
 }
+#elif defined(EQ_DOUBLE_LANES)
+// Avoids .zw IMMEDIATE64 literals in dadd/dmul because d3d10warp.dll mis-executes them.
+cbuffer DblLaneParams : register(b0)
+{
+    double da;
+    double db;
+    double2 dc;
+    double2 dd;
+    double2 de;
+};
+RWStructuredBuffer<double2> dlOut : register(u0);
+RWStructuredBuffer<uint4> dlFlags : register(u1);
+
+[numthreads(4, 1, 1)]
+void eq_double_lanes(uint3 tid : SV_DispatchThreadID)
+{
+    double t = (double)tid.x;
+    double2 v = double2(t, t) * dd;
+    double x = da + v.x;
+    double y = db - v.y;
+    double z = dc.x * x + de.x;
+    double w = dc.y - y * dd.x;
+    double c0 = (x >= y) ? z : w;
+    double c1 = (z < w) ? (x + de.y) : (y - de.x);
+    bool eq0 = (c0 == (z + 0.0));
+    bool ne0 = (c1 != 0.0);
+    dlOut[tid.x] = double2(c0, c1);
+    dlFlags[tid.x] = uint4(eq0 ? 1u : 0u, ne0 ? 1u : 0u, (uint)max(0.0, c0), (uint)asuint((float)c1));
+}
+
+#elif defined(EQ_VS_CLIP_CULL)
+cbuffer ClipParams : register(b0)
+{
+    float4 clipPlane;
+    uint4 clipTag;
+};
+struct ClipVSIn
+{
+    float4 pos : POSITION0;
+    float2 uv0 : TEXCOORD0;
+    float3 nrm : NORMAL1;
+};
+struct ClipVSOut
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation uint tag : TEXCOORD1;
+    float clipDist : SV_ClipDistance0;
+    float cullDist : SV_CullDistance0;
+};
+ClipVSOut eq_vs_clip_cull(ClipVSIn i)
+{
+    ClipVSOut o;
+    o.pos = i.pos + float4(0.1, -0.2, 0.0, 0.0);
+    o.uv = i.uv0 + i.nrm.xy * 0.25;
+    o.tag = clipTag.x ^ (uint)abs(i.nrm.z * 7.0);
+    o.clipDist = dot(i.pos, clipPlane) + 2.0;
+    o.cullDist = dot(i.pos.xyz, i.nrm) + 3.0;
+    return o;
+}
+
+#elif defined(EQ_PS_PACKED_SYSVAL)
+struct SysPSOut
+{
+    float4 col : SV_Target0;
+    uint covOut : SV_Coverage;
+};
+SysPSOut eq_ps_packed_sysval(
+    float2 uv : TEXCOORD0,
+    float4 pos : SV_Position,
+    uint prim : SV_PrimitiveID,
+    bool front : SV_IsFrontFace,
+    uint samp : SV_SampleIndex,
+    uint covIn : SV_Coverage)
+{
+    SysPSOut o;
+    float f = front ? 1.0 : 0.25;
+    o.col = float4(uv.x + f, uv.y + (float)prim * 0.125, (float)samp, (float)(covIn & 15u));
+    o.covOut = covIn;
+    return o;
+}
+
+#elif defined(EQ_GS_51)
+cbuffer Gs51Params : register(b0, space1)
+{
+    float4 gsScale;
+};
+struct Gs51In { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct Gs51Out
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    uint vp : SV_ViewportArrayIndex;
+    uint rt : SV_RenderTargetArrayIndex;
+};
+[maxvertexcount(3)]
+void eq_gs_51(triangle Gs51In v[3], uint pid : SV_PrimitiveID, inout TriangleStream<Gs51Out> stream)
+{
+    [unroll] for (uint i = 0; i < 3; ++i)
+    {
+        Gs51Out o;
+        o.pos = v[i].pos * gsScale;
+        o.uv = v[i].uv + (float)i * 0.125;
+        o.vp = pid & 1u;
+        o.rt = (pid + i) & 1u;
+        stream.Append(o);
+    }
+    stream.RestartStrip();
+}
+
+#elif defined(EQ_DS_51)
+cbuffer Ds51Params : register(b0, space1)
+{
+    float4 dsBias;
+};
+struct Ds51CP { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct Ds51Patch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; float extra : EXTRA0; };
+struct Ds51Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+[domain("tri")]
+Ds51Out eq_ds_51(Ds51Patch patch, float3 b : SV_DomainLocation, const OutputPatch<Ds51CP, 3> op)
+{
+    Ds51Out o;
+    o.pos = op[0].pos * b.x + op[1].pos * b.y + op[2].pos * b.z + dsBias;
+    o.uv = op[0].uv * b.x + op[1].uv * b.y + op[2].uv * b.z + patch.extra;
+    return o;
+}
+
+#elif defined(EQ_HS_51)
+cbuffer Hs51Params : register(b0, space1)
+{
+    float4 hsTess;
+};
+struct Hs51CP { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct Hs51Patch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+Hs51Patch Hs51PC(InputPatch<Hs51CP, 3> ip)
+{
+    Hs51Patch o;
+    o.edges[0] = clamp(abs(hsTess.x) + 1.5, 1.0, 4.0);
+    o.edges[1] = clamp(abs(hsTess.y) + 1.5, 1.0, 4.0);
+    o.edges[2] = clamp(abs(hsTess.z) + 1.5, 1.0, 4.0);
+    o.inside = clamp(abs(hsTess.w) + 1.5, 1.0, 4.0);
+    return o;
+}
+[domain("tri")]
+[partitioning("integer")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("Hs51PC")]
+Hs51CP eq_hs_51(InputPatch<Hs51CP, 3> ip, uint id : SV_OutputControlPointID)
+{
+    Hs51CP o;
+    o.pos = ip[id].pos + hsTess * 0.1;
+    o.uv = ip[id].uv + 0.25;
+    return o;
+}
 #endif

@@ -281,6 +281,7 @@ struct ShaderMeta {
   bool hasInnerCoverage = false;
   bool hasStencilRef = false;
   bool hasDepthOut = false;
+  bool usesThreadOrGroupId = false;
   uint32_t tgX = 1, tgY = 1, tgZ = 1;
   D3D12_PRIMITIVE_TOPOLOGY_TYPE gsTopoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   D3D12_PRIMITIVE_TOPOLOGY gsTopo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -504,6 +505,8 @@ static void ParseDisassembly(const std::vector<uint8_t>& bc, ShaderMeta& meta) {
       continue;
     }
     if (t.find("vInnerCoverage") != std::string::npos) meta.hasInnerCoverage = true;
+    if (t.find("vThreadID") != std::string::npos && t.find("vThreadIDInGroup") == std::string::npos) meta.usesThreadOrGroupId = true;
+    if (t.find("vThreadGroupID") != std::string::npos) meta.usesThreadOrGroupId = true;
     if (t.find("oStencilRef") != std::string::npos) meta.hasStencilRef = true;
     if (StartsWith(t, "dcl_output") && t.find("oDepth") != std::string::npos) meta.hasDepthOut = true;
 
@@ -1714,6 +1717,7 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
   meta.hasInnerCoverage = origMeta.hasInnerCoverage || newMeta.hasInnerCoverage;
   meta.hasStencilRef = origMeta.hasStencilRef || newMeta.hasStencilRef;
   meta.hasDepthOut = origMeta.hasDepthOut || newMeta.hasDepthOut;
+  meta.usesThreadOrGroupId = origMeta.usesThreadOrGroupId || newMeta.usesThreadOrGroupId;
   if (origMeta.stage == ShaderStage::CS) {
     meta.tgX = origMeta.tgX; meta.tgY = origMeta.tgY; meta.tgZ = origMeta.tgZ;
   }
@@ -2761,7 +2765,8 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
           D3D12_GPU_DESCRIPTOR_HANDLE gh = {sampHeap->GetGPUDescriptorHandleForHeapStart().ptr + SIZE_T(u.second) * ctx.samplerInc};
           ctx.cmd->SetComputeRootDescriptorTable(u.first, gh);
         }
-        const uint32_t dx = (meta.tgX >= 32) ? 1u : 2u;
+        const bool singleGroupOnly = (meta.tgX == 1 && meta.tgY == 1 && meta.tgZ == 1 && !meta.usesThreadOrGroupId);
+        const uint32_t dx = (meta.tgX >= 32 || singleGroupOnly) ? 1u : 2u;
         const uint32_t dy = (meta.tgY >= 32 || meta.tgY == 1) ? 1u : 2u;
         ctx.cmd->Dispatch(dx, dy, 1);
       } else {
