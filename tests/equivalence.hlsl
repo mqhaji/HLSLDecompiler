@@ -723,4 +723,74 @@ DsQuadOut eq_ds_quad(DsQuadPatch p, float2 uv : SV_DomainLocation, const OutputP
     o.uv = uv + p.extra;
     return o;
 }
+
+#elif defined(EQ_HS_TRI)
+struct HsTriCP { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct HsTriPatch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; float extra : EXTRA; };
+HsTriPatch HsTriPC(InputPatch<HsTriCP, 3> ip, uint pid : SV_PrimitiveID)
+{
+    HsTriPatch o;
+    o.edges[0] = 2.0; o.edges[1] = 3.0; o.edges[2] = 4.0;
+    o.inside = 2.5;
+    o.extra = ip[0].uv.x + ip[1].uv.y;
+    return o;
+}
+[domain("tri")]
+[partitioning("fractional_odd")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("HsTriPC")]
+[maxtessfactor(16.0)]
+HsTriCP eq_hs_tri(InputPatch<HsTriCP, 3> ip, uint id : SV_OutputControlPointID)
+{
+    HsTriCP o;
+    o.pos = ip[id].pos * 2.0;
+    o.uv = ip[id].uv + 0.5;
+    return o;
+}
+
+#elif defined(EQ_HS_QUAD)
+struct HsQuadCP { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct HsQuadPatch { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; float2 extra : EXTRA; };
+HsQuadPatch HsQuadPC(InputPatch<HsQuadCP, 4> ip, OutputPatch<HsQuadCP, 4> op, uint pid : SV_PrimitiveID)
+{
+    HsQuadPatch o;
+    o.edges[0] = 2.0; o.edges[1] = 3.0; o.edges[2] = 4.0; o.edges[3] = 5.0;
+    o.inside[0] = 2.5; o.inside[1] = 3.5;
+    o.extra = op[0].uv + op[2].uv + (float)pid;
+    return o;
+}
+[domain("quad")]
+[partitioning("integer")]
+[outputtopology("triangle_ccw")]
+[outputcontrolpoints(4)]
+[patchconstantfunc("HsQuadPC")]
+HsQuadCP eq_hs_quad(InputPatch<HsQuadCP, 4> ip, uint id : SV_OutputControlPointID)
+{
+    HsQuadCP o;
+    o.pos = ip[id].pos + float4(0.0, 1.0, 0.0, 0.0);
+    o.uv = ip[id].uv * 0.5;
+    return o;
+}
+
+#elif defined(EQ_HS_PASSTHROUGH)
+struct HsPassCP { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct HsPassPatch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+HsPassPatch HsPassPC(InputPatch<HsPassCP, 3> ip, uint pid : SV_PrimitiveID)
+{
+    HsPassPatch o;
+    float d = length(ip[0].pos.xyz) + 1.0;
+    o.edges[0] = d; o.edges[1] = d + 1.0; o.edges[2] = d + 2.0;
+    o.inside = d * 0.5;
+    return o;
+}
+[domain("tri")]
+[partitioning("pow2")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("HsPassPC")]
+HsPassCP eq_hs_passthrough(InputPatch<HsPassCP, 3> ip, uint id : SV_OutputControlPointID)
+{
+    return ip[id];
+}
 #endif

@@ -63,7 +63,10 @@ $cases = @(
     @("cs_5_0", "eq_signed_atomics"),
     @("cs_5_0", "eq_mixed_atomic"),
     @("ds_5_0", "eq_ds_tri"),
-    @("ds_5_0", "eq_ds_quad")
+    @("ds_5_0", "eq_ds_quad"),
+    @("hs_5_0", "eq_hs_tri"),
+    @("hs_5_0", "eq_hs_quad"),
+    @("hs_5_0", "eq_hs_passthrough")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {

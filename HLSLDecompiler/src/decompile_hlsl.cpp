@@ -179,6 +179,11 @@ public:
 	map<uint32_t, set<uint32_t>> mSignedAtomicWordOffsets;
 	map<uint32_t, set<uint32_t>> mUnsignedAtomicWordOffsets;
 	set<uint32_t> mPerFieldWordUAVs;
+	bool mInHullPatchFunc = false;
+	bool mHullHasCtrlPhase = false;
+	bool mHullPhaseInstanced = false;
+	string mHullPatchFuncHeader;
+	string mHullPatchFuncFooter;
 	set<pair<ResourceGroup, uint32_t>> mWordBuffers;
 	string mRuntimeInput;
 
@@ -877,6 +882,265 @@ public:
 		mOutput.insert(mOutput.end(), signature.begin(), signature.end());
 	}
 
+	void WriteHullSignature(Shader *shader)
+	{
+		mOutputRegisterType.clear();
+		mRemappedOutputRegisters.clear();
+		mSV_Position.clear();
+		const ShaderInfo &info = *shader->sInfo;
+		uint32_t inCP = 0, outCP = 0;
+		string domain = "tri", partitioning = "integer", outPrim = "triangle_cw";
+		bool hasMaxTess = false;
+		float maxTess = 0.0f;
+		string declarations;
+		for (const Declaration &decl : shader->asPhase[HS_GLOBAL_DECL].ppsDecl[0])
+		{
+			if (decl.eOpcode == OPCODE_DCL_INPUT_CONTROL_POINT_COUNT)
+				inCP = decl.value.ui32MaxOutputVertexCount;
+			else if (decl.eOpcode == OPCODE_DCL_OUTPUT_CONTROL_POINT_COUNT)
+				outCP = decl.value.ui32MaxOutputVertexCount;
+			else if (decl.eOpcode == OPCODE_DCL_TESS_DOMAIN)
+			{
+				if (decl.value.eTessDomain == TESSELLATOR_DOMAIN_QUAD) domain = "quad";
+				else if (decl.value.eTessDomain == TESSELLATOR_DOMAIN_ISOLINE) domain = "isoline";
+				else domain = "tri";
+			}
+			else if (decl.eOpcode == OPCODE_DCL_TESS_PARTITIONING)
+			{
+				if (decl.value.eTessPartitioning == TESSELLATOR_PARTITIONING_POW2) partitioning = "pow2";
+				else if (decl.value.eTessPartitioning == TESSELLATOR_PARTITIONING_FRACTIONAL_ODD) partitioning = "fractional_odd";
+				else if (decl.value.eTessPartitioning == TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN) partitioning = "fractional_even";
+				else partitioning = "integer";
+			}
+			else if (decl.eOpcode == OPCODE_DCL_TESS_OUTPUT_PRIMITIVE)
+			{
+				if (decl.value.eTessOutPrim == TESSELLATOR_OUTPUT_POINT) outPrim = "point";
+				else if (decl.value.eTessOutPrim == TESSELLATOR_OUTPUT_LINE) outPrim = "line";
+				else if (decl.value.eTessOutPrim == TESSELLATOR_OUTPUT_TRIANGLE_CCW) outPrim = "triangle_ccw";
+				else outPrim = "triangle_cw";
+			}
+			else if (decl.eOpcode == OPCODE_DCL_HS_MAX_TESSFACTOR)
+			{
+				hasMaxTess = true;
+				maxTess = decl.value.fMaxTessFactor;
+			}
+			else if (decl.eOpcode == OPCODE_CUSTOMDATA && decl.ui32NumOperands)
+			{
+				auto needsBits = [](uint32_t word) { return word != 0 && !(word & 0x7f800000); };
+				for (uint32_t i = 0; i < decl.ui32NumOperands; ++i)
+				{
+					const ICBVec4 &v = decl.asImmediateConstBuffer[i];
+					if (needsBits(v.a) || needsBits(v.b) || needsBits(v.c) || needsBits(v.d))
+						mIntegerICB = true;
+				}
+				auto literal = [&](uint32_t bits) { return mIntegerICB ? to_string(bits) + "u" : floatLiteral(bits); };
+				string type = mIntegerICB ? "uint4" : "float4";
+				declarations += "static const " + type + " icb[] = {\n";
+				for (uint32_t i = 0; i < decl.ui32NumOperands; ++i)
+				{
+					const ICBVec4 &v = decl.asImmediateConstBuffer[i];
+					declarations += "  " + type + "(" + literal(v.a) + ", " + literal(v.b) + ", " + literal(v.c) + ", " + literal(v.d) + ")";
+					declarations += i + 1 == decl.ui32NumOperands ? "\n" : ",\n";
+				}
+				declarations += "};\n\n";
+			}
+		}
+
+		nativeUintInputs.insert("vOutputControlPointID");
+		nativeUintInputs.insert("vForkInstanceID");
+		nativeUintInputs.insert("vJoinInstanceID");
+		nativeUintInputs.insert("vPrim");
+
+		// Input control point struct (ISGN).
+		uint32_t inSlots = 0;
+		string inUnpackCtrl, inUnpackPatch;
+		if (info.ui32NumInputSignatures)
+		{
+			const auto sep = SeparateFields(info.psInputSignatures, info.ui32NumInputSignatures);
+			declarations += "struct HSInput {\n";
+			for (uint32_t i = 0; i < info.ui32NumInputSignatures; ++i)
+			{
+				const auto &p = info.psInputSignatures[i];
+				if (p.ui32Register >= 32) continue;
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "value" + to_string(i);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sep.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
+				if (sep.count(i)) field += "[0]";
+				inSlots = max(inSlots, p.ui32Register + 1);
+				string val = "ip[i]." + field;
+				if (type != "float") val = "asfloatbits(" + val + ")";
+				inUnpackCtrl += "    v[i][" + to_string(p.ui32Register) + "]." + mask + " = " + val + ";\n";
+				inUnpackPatch += "    vicp[i][" + to_string(p.ui32Register) + "]." + mask + " = " + val + ";\n";
+			}
+			declarations += "};\n\n";
+		}
+
+		// Output control point struct (OSGN).
+		uint32_t outSlots = 0;
+		string outUnpackPatch, ctrlLocals, ctrlReturn, passthroughBody;
+		set<uint32_t> declaredCtrlOut;
+		if (info.ui32NumOutputSignatures)
+		{
+			const auto sep = SeparateFields(info.psOutputSignatures, info.ui32NumOutputSignatures);
+			declarations += "struct HSOutput {\n";
+			ctrlReturn += "  {\n  HSOutput _out = (HSOutput)0;\n";
+			passthroughBody += "  HSOutput _out = (HSOutput)0;\n";
+			for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
+			{
+				const auto &p = info.psOutputSignatures[i];
+				if (p.ui32Register >= 32) continue;
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "value" + to_string(i);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sep.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
+				if (sep.count(i)) field += "[0]";
+				outSlots = max(outSlots, p.ui32Register + 1);
+				if (declaredCtrlOut.insert(p.ui32Register).second)
+					ctrlLocals += "  float4 o" + to_string(p.ui32Register) + " = 0;\n";
+				string outVal = "o" + to_string(p.ui32Register) + "." + mask;
+				if (type != "float") outVal = "as" + type + "(" + outVal + ")";
+				ctrlReturn += "  _out." + field + " = " + outVal + ";\n";
+				string opVal = "op[i]." + field;
+				if (type != "float") opVal = "asfloatbits(" + opVal + ")";
+				outUnpackPatch += "    vocp[i][" + to_string(p.ui32Register) + "]." + mask + " = " + opVal + ";\n";
+				// Match passthrough output field to input field by semantic name+index.
+				for (uint32_t j = 0; j < info.ui32NumInputSignatures; ++j)
+				{
+					const auto &ip = info.psInputSignatures[j];
+					if (ip.SemanticName == p.SemanticName && ip.ui32SemanticIndex == p.ui32SemanticIndex)
+					{
+						string inField = "value" + to_string(j);
+						const auto inSep = SeparateFields(info.psInputSignatures, info.ui32NumInputSignatures);
+						if (inSep.count(j)) inField += "[0]";
+						passthroughBody += "  _out." + field + " = ip[vOutputControlPointID]." + inField + ";\n";
+						break;
+					}
+				}
+			}
+			declarations += "};\n\n";
+			ctrlReturn += "  return _out;\n  }\n";
+			passthroughBody += "  return _out;\n";
+		}
+
+		// Patch constant struct (PCSG).
+		uint32_t patchSlots = 0;
+		string patchPack;
+		if (info.ui32NumPatchConstantSignatures)
+		{
+			vector<InOutSignature> tessFactors, insideFactors, userPatches;
+			for (uint32_t i = 0; i < info.ui32NumPatchConstantSignatures; ++i)
+			{
+				const auto &p = info.psPatchConstantSignatures[i];
+				if (p.SemanticName == "SV_TessFactor") tessFactors.push_back(p);
+				else if (p.SemanticName == "SV_InsideTessFactor") insideFactors.push_back(p);
+				else userPatches.push_back(p);
+			}
+			auto bySemIdx = [](const InOutSignature &a, const InOutSignature &b) { return a.ui32SemanticIndex < b.ui32SemanticIndex; };
+			sort(tessFactors.begin(), tessFactors.end(), bySemIdx);
+			sort(insideFactors.begin(), insideFactors.end(), bySemIdx);
+
+			declarations += "struct HSPatch {\n";
+			if (!tessFactors.empty())
+			{
+				declarations += "  float edges[" + to_string(tessFactors.size()) + "] : SV_TessFactor;\n";
+				for (size_t i = 0; i < tessFactors.size(); ++i)
+				{
+					const auto &p = tessFactors[i];
+					patchSlots = max(patchSlots, p.ui32Register + 1);
+					string mask;
+					for (int lane = 0; lane < 4; ++lane)
+						if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+					patchPack += "  _patch.edges[" + to_string(i) + "] = o[" + to_string(p.ui32Register) + "]." + mask + ";\n";
+				}
+			}
+			if (!insideFactors.empty())
+			{
+				if (insideFactors.size() == 1)
+					declarations += "  float inside : SV_InsideTessFactor;\n";
+				else
+					declarations += "  float inside[" + to_string(insideFactors.size()) + "] : SV_InsideTessFactor;\n";
+				for (size_t i = 0; i < insideFactors.size(); ++i)
+				{
+					const auto &p = insideFactors[i];
+					patchSlots = max(patchSlots, p.ui32Register + 1);
+					string mask;
+					for (int lane = 0; lane < 4; ++lane)
+						if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+					string dst = insideFactors.size() == 1 ? "_patch.inside" : ("_patch.inside[" + to_string(i) + "]");
+					patchPack += "  " + dst + " = o[" + to_string(p.ui32Register) + "]." + mask + ";\n";
+				}
+			}
+			const auto sepPC = userPatches.empty() ? set<uint32_t>() : SeparateFields(userPatches.data(), static_cast<uint32_t>(userPatches.size()));
+			for (uint32_t i = 0; i < userPatches.size(); ++i)
+			{
+				const auto &p = userPatches[i];
+				patchSlots = max(patchSlots, p.ui32Register + 1);
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "patchVal" + to_string(i);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sepPC.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
+				if (sepPC.count(i)) field += "[0]";
+				string val = "o[" + to_string(p.ui32Register) + "]." + mask;
+				if (type != "float") val = "as" + type + "(" + val + ")";
+				patchPack += "  _patch." + field + " = " + val + ";\n";
+			}
+			declarations += "};\n\n";
+		}
+
+		// Build patch constant function header/footer.
+		mHullPatchFuncHeader = "HSPatch PatchConstantFunc(\n  InputPatch<HSInput, " + to_string(inCP) + "> ip,\n  OutputPatch<HSOutput, " + to_string(outCP) + "> op,\n  uint vPrim : SV_PrimitiveID)\n{\n";
+		if (inSlots && inCP)
+		{
+			mHullPatchFuncHeader += "  float4 vicp[" + to_string(inCP) + "][" + to_string(inSlots) + "];\n";
+			mHullPatchFuncHeader += "  [unroll] for (int i = 0; i < " + to_string(inCP) + "; ++i) {\n" + inUnpackPatch + "  }\n";
+		}
+		if (outSlots && outCP)
+		{
+			mHullPatchFuncHeader += "  float4 vocp[" + to_string(outCP) + "][" + to_string(outSlots) + "];\n";
+			mHullPatchFuncHeader += "  [unroll] for (int i = 0; i < " + to_string(outCP) + "; ++i) {\n" + outUnpackPatch + "  }\n";
+		}
+		if (patchSlots)
+			mHullPatchFuncHeader += "  float4 o[" + to_string(patchSlots) + "] = (float4[" + to_string(patchSlots) + "])0;\n";
+		mHullPatchFuncFooter = "  HSPatch _patch = (HSPatch)0;\n" + patchPack + "  return _patch;\n";
+
+		mHullHasCtrlPhase = shader->asPhase[HS_CTRL_POINT_PHASE].ui32InstanceCount > 0 &&
+			!shader->asPhase[HS_CTRL_POINT_PHASE].ppsInst[0].empty();
+		string attrs = "[domain(\"" + domain + "\")]\n"
+			"[partitioning(\"" + partitioning + "\")]\n"
+			"[outputtopology(\"" + outPrim + "\")]\n"
+			"[outputcontrolpoints(" + to_string(outCP) + ")]\n"
+			"[patchconstantfunc(\"PatchConstantFunc\")]\n";
+		if (hasMaxTess)
+			attrs += "[maxtessfactor(" + floatLiteral(*reinterpret_cast<const uint32_t*>(&maxTess)) + ")]\n";
+
+		string sig = declarations + attrs + "HSOutput main(\n  InputPatch<HSInput, " + to_string(inCP) + "> ip,\n  uint vOutputControlPointID : SV_OutputControlPointID,\n  uint vPrim : SV_PrimitiveID)\n{\n";
+		if (mHullHasCtrlPhase)
+		{
+			if (inSlots && inCP)
+			{
+				sig += "  float4 v[" + to_string(inCP) + "][" + to_string(inSlots) + "];\n";
+				sig += "  [unroll] for (int i = 0; i < " + to_string(inCP) + "; ++i) {\n" + inUnpackCtrl + "  }\n";
+			}
+			sig += ctrlLocals;
+			mOutputAssignments = ctrlReturn;
+			mInHullPatchFunc = false;
+		}
+		else
+		{
+			sig += passthroughBody + "}\n\n" + mHullPatchFuncHeader;
+			mOutputAssignments.clear();
+			mInHullPatchFunc = true;
+		}
+		mOutput.insert(mOutput.end(), sig.begin(), sig.end());
+	}
+
 	// One DXBC register can hold several independent semantics. Assemble its
 	// lanes before the first instruction and unpack them on every return.
 	void WriteDX11Signature(Shader *shader)
@@ -886,6 +1150,7 @@ public:
 		// differences. Add regression cases for sparse inputs and packed system values before changing the layout.
 		if (shader->eShaderType == GEOMETRY_SHADER) return WriteGeometrySignature(shader);
 		if (shader->eShaderType == DOMAIN_SHADER) return WriteDomainSignature(shader);
+		if (shader->eShaderType == HULL_SHADER) return WriteHullSignature(shader);
 		string attributes, args, generatedInputs, locals;
 		const ShaderInfo &info = *shader->sInfo;
 		for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
@@ -1713,10 +1978,24 @@ public:
 	// Some details missing from the binding table can be inferred from the instructions.
 	void ResolveResourceTypes(Shader *shader)
 	{
+		vector<const Instruction*> allInsts;
+		if (shader->eShaderType == HULL_SHADER)
+		{
+			for (uint32_t ph : { HS_CTRL_POINT_PHASE, HS_FORK_PHASE, HS_JOIN_PHASE })
+				for (uint32_t instIdx = 0; instIdx < shader->asPhase[ph].ui32InstanceCount; ++instIdx)
+					for (const Instruction &inst : shader->asPhase[ph].ppsInst[instIdx])
+						allInsts.push_back(&inst);
+		}
+		else
+		{
+			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+				allInsts.push_back(&inst);
+		}
 		map<uint32_t, bool> allStaticUavOffsets;
 		map<uint32_t, bool> hasUavAtomic;
-		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+		for (const Instruction *pInst : allInsts)
 		{
+			const Instruction &inst = *pInst;
 			const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
 			const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
 			if (atomic)
@@ -1767,8 +2046,9 @@ public:
 			GetConstantBufferFromBindingPoint(RGROUP_UAV, slot, shader->sInfo, &layout);
 			if (!layout || layout->asVars.empty())
 				return false;
-			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+			for (const Instruction *pInst : allInsts)
 			{
+				const Instruction &inst = *pInst;
 				const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
 				const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
 				if (!atomic) continue;
@@ -1795,8 +2075,9 @@ public:
 			if (allStaticUavOffsets[slot] && !mSignedAtomicWordOffsets[slot].empty() && !mUnsignedAtomicWordOffsets[slot].empty())
 				mPerFieldWordUAVs.insert(slot);
 		}
-		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+		for (const Instruction *pInst : allInsts)
 		{
+			const Instruction &inst = *pInst;
 			const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
 			const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
 			if (inst.eOpcode == OPCODE_LD || inst.eOpcode == OPCODE_LD_MS || inst.eOpcode == OPCODE_SAMPLE ||
@@ -3154,14 +3435,29 @@ public:
 				}
 			}
 			size_t reg = token.find_first_not_of("-|");
-			if (reg != string::npos && (token[reg] == 'x' || token.compare(reg, 2, "v[") == 0))
+			if (reg != string::npos && mInHullPatchFunc)
 			{
-				size_t begin = token.find('[');
-				if (begin != string::npos && begin + 1 < token.size() && !isdigit((unsigned char)token[begin + 1]))
+				if (token.compare(reg, 4, "vpc[") == 0)
+					token.replace(reg, 4, "o[");
+				else if (token.compare(reg, 3, "vpc") == 0 && reg + 3 < token.size() && isdigit((unsigned char)token[reg + 3]))
 				{
-					size_t end = token.find_first_of("+]", begin);
-					if (end == string::npos) return 0;
-					token.insert(end, ")").insert(begin + 1, "asint(");
+					size_t end = reg + 3;
+					while (end < token.size() && isdigit((unsigned char)token[end])) ++end;
+					token.replace(reg, end - reg, "o[" + token.substr(reg + 3, end - (reg + 3)) + "]");
+				}
+			}
+			if (reg != string::npos && (token[reg] == 'x' || token.compare(reg, 2, "v[") == 0 ||
+				token.compare(reg, 2, "o[") == 0 || token.compare(reg, 5, "vicp[") == 0 || token.compare(reg, 5, "vocp[") == 0))
+			{
+				for (size_t begin = token.find('['); begin != string::npos; begin = token.find('[', begin + 1))
+				{
+					if (begin + 1 < token.size() && !isdigit((unsigned char)token[begin + 1]))
+					{
+						size_t end = token.find_first_of("+]", begin);
+						if (end == string::npos) return 0;
+						token.insert(end, ")").insert(begin + 1, "asint(");
+						begin = end + 7;
+					}
 				}
 			}
 			if (token.size() >= opcodeSize) return 0;
@@ -3431,6 +3727,14 @@ public:
 		StringStringMap::iterator i = mRemappedOutputRegisters.find(target);
 		if (i != mRemappedOutputRegisters.end())
 			strcpy_s(target, opcodeSize, i->second.c_str());		// only used for opcode strings.
+		if (mInHullPatchFunc && target[0] == 'o' && isdigit((unsigned char)target[1]))
+		{
+			string s(target);
+			size_t end = 1;
+			while (end < s.size() && isdigit((unsigned char)s[end])) ++end;
+			string rew = "o[" + s.substr(1, end - 1) + "]" + s.substr(end);
+			strcpy_s(target, opcodeSize, rew.c_str());
+		}
 		return target;
 	}
 
@@ -4666,9 +4970,26 @@ public:
 			case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
 			case OPERAND_TYPE_INPUT_PRIMITIVEID:
 			case OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+			case OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+			case OPERAND_TYPE_INPUT_FORK_INSTANCE_ID:
+			case OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID:
 			case OPERAND_TYPE_INPUT_COVERAGE_MASK:
 			case OPERAND_TYPE_INNER_COVERAGE:
 				return true;
+			case OPERAND_TYPE_INPUT_PATCH_CONSTANT:
+			{
+				if (!shader || !shader->sInfo || !shader->sInfo->psPatchConstantSignatures) return false;
+				const uint8_t readMask = srcLaneMask(op, dstMask);
+				for (uint32_t s = 0; s < shader->sInfo->ui32NumPatchConstantSignatures; ++s)
+				{
+					const auto &sig = shader->sInfo->psPatchConstantSignatures[s];
+					if (sig.ui32Register != op.ui32RegisterNumber) continue;
+					if ((sig.ui32Mask & readMask) == 0) continue;
+					if (sig.eComponentType != INOUT_COMPONENT_FLOAT32)
+						return true;
+				}
+				return false;
+			}
 			case OPERAND_TYPE_INPUT:
 			{
 				if (!shader || !shader->sInfo || !shader->sInfo->psInputSignatures) return false;
@@ -4711,7 +5032,7 @@ public:
 		return integerTexture(it->second);
 	}
 
-	void AnalyzeTempRegisters(const Shader *shader, const vector<Instruction> &code)
+	void AnalyzeTempRegisters(const Shader *shader, const vector<Instruction> &code, const vector<Declaration> *decls = nullptr)
 	{
 		wordTempTable.clear();
 		hasWordTemps = false;
@@ -4724,7 +5045,8 @@ public:
 		if (n == 0) return;
 
 		uint32_t numTemps = 0;
-		for (const auto &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
+		const auto &declList = decls ? *decls : shader->asPhase[MAIN_PHASE].ppsDecl[0];
+		for (const auto &decl : declList)
 		{
 			if (decl.eOpcode == OPCODE_DCL_TEMPS && decl.value.ui32NumTemps > numTemps)
 				numTemps = decl.value.ui32NumTemps;
@@ -6186,16 +6508,21 @@ public:
 		bool skip_shader = false;
 		bool indexedInputs = false;
 
-		vector<Instruction> *instructions = &shader->asPhase[MAIN_PHASE].ppsInst[0];
-		size_t inst_count = instructions->size();
-		if (!shader->dx9Shader) AnalyzeTempRegisters(shader, *instructions);
+		const bool isHull = shader->eShaderType == HULL_SHADER;
+		vector<Instruction> *instructions = isHull ? nullptr : &shader->asPhase[MAIN_PHASE].ppsInst[0];
+		size_t inst_count = isHull ? 0 : instructions->size();
+		uint32_t forkIdx = 0, joinIdx = 0;
+		bool inSubPhase = false;
+		bool ctrlReturned = false;
+		bool hullPhaseDoWhile = false;
+		if (!shader->dx9Shader && !isHull) AnalyzeTempRegisters(shader, *instructions);
 		bool readUAV = false;
 		size_t splitStore = 0;
 
-		while (pos < size && iNr < inst_count)
+		while (pos < size && (isHull || iNr < inst_count))
 		{
-			Instruction *instr = &(*instructions)[iNr];
-			if (instr->eOpcode == OPCODE_CUSTOMDATA)
+			Instruction *instr = (instructions && iNr < inst_count) ? &(*instructions)[iNr] : nullptr;
+			if (instr && instr->eOpcode == OPCODE_CUSTOMDATA)
 			{
 				++iNr;
 				continue;
@@ -6245,7 +6572,7 @@ public:
 			}
 
 			if (!strncmp(statement, "vs_", 3) ||
-				!strncmp(statement, "hs_", 3) ||
+				(!strncmp(statement, "hs_", 3) && isdigit((unsigned char)statement[3])) ||
 				!strncmp(statement, "ds_", 3) ||
 				!strncmp(statement, "gs_", 3) ||
 				!strncmp(statement, "ps_", 3) ||
@@ -6275,6 +6602,7 @@ public:
 			} //dx9
 			else if (!strcmp(statement, "dcl_immediateConstantBuffer"))
 			{
+				if (isHull) { NextLine(c, pos, size); continue; }
 				for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
 				{
 					if (decl.eOpcode != OPCODE_CUSTOMDATA || !decl.ui32NumOperands)
@@ -6702,8 +7030,82 @@ public:
 				//                      { 0, 0, 0, 1.000000} }
 				// Already emitted from the decoded declaration, including its full precision.
 			}
+			else if (isHull && !strcmp(statement, "hs_decls"))
+			{
+			}
+			else if (isHull && (!strcmp(statement, "hs_control_point_phase") || !strcmp(statement, "hs_fork_phase") || !strcmp(statement, "hs_join_phase")))
+			{
+				if (inSubPhase)
+				{
+					appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+					inSubPhase = false;
+					hullPhaseDoWhile = false;
+				}
+				if (!strcmp(statement, "hs_control_point_phase"))
+				{
+					instructions = &shader->asPhase[HS_CTRL_POINT_PHASE].ppsInst[0];
+					inst_count = instructions->size();
+					iNr = 0;
+					AnalyzeTempRegisters(shader, *instructions, &shader->asPhase[HS_CTRL_POINT_PHASE].ppsDecl[0]);
+				}
+				else
+				{
+					if (!mInHullPatchFunc)
+					{
+						if (!ctrlReturned && !mOutputAssignments.empty())
+							appendOutput(mOutputAssignments.c_str());
+						mOutputAssignments.clear();
+						appendOutput(("}\n\n" + mHullPatchFuncHeader).c_str());
+						mInHullPatchFunc = true;
+					}
+					const bool isFork = !strcmp(statement, "hs_fork_phase");
+					const uint32_t ph = isFork ? HS_FORK_PHASE : HS_JOIN_PHASE;
+					const uint32_t idx = isFork ? forkIdx++ : joinIdx++;
+					instructions = &shader->asPhase[ph].ppsInst[idx];
+					const auto &decls = shader->asPhase[ph].ppsDecl[idx];
+					inst_count = instructions->size();
+					iNr = 0;
+					AnalyzeTempRegisters(shader, *instructions, &decls);
+					uint32_t count = 1;
+					const OPCODE_TYPE countOp = isFork ? OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT : OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT;
+					for (const auto &d : decls)
+						if (d.eOpcode == countOp && d.value.aui32HullPhaseInstanceInfo[1] > 1)
+							count = d.value.aui32HullPhaseInstanceInfo[1];
+					if (count > 1)
+					{
+						const char *idName = isFork ? "vForkInstanceID" : "vJoinInstanceID";
+						appendOutput(("  [unroll] for (uint " + string(idName) + " = 0; " + idName + " < " + to_string(count) + "; ++" + idName + ") {\n").c_str());
+						mHullPhaseInstanced = true;
+					}
+					else
+					{
+						bool hasEarlyRet = false;
+						for (size_t k = 0; k < inst_count; ++k)
+						{
+							if (((*instructions)[k].eOpcode == OPCODE_RET && k + 1 < inst_count) ||
+								(*instructions)[k].eOpcode == OPCODE_RETC)
+							{
+								hasEarlyRet = true;
+								break;
+							}
+						}
+						if (hasEarlyRet)
+						{
+							appendOutput("  do {\n");
+							hullPhaseDoWhile = true;
+						}
+						else
+						{
+							appendOutput("  {\n");
+						}
+						mHullPhaseInstanced = false;
+					}
+					inSubPhase = true;
+				}
+			}
 			else if (!strcmp(statement, "dcl_indexrange"))
 			{
+				if (isHull) { NextLine(c, pos, size); continue; }
 				int first = 0, count = 0;
 				remapTarget(op1);
 				if (sscanf_s(op1, "v%d", &first) != 1 || sscanf_s(op2, "%d", &count) != 1 || first < 0 || count <= 0 || first + count > 32)
@@ -6813,8 +7215,14 @@ public:
 					strcmp(statement, "dcl_input_ps_sgv") &&
 					strcmp(statement, "dcl_input_ps_siv") &&
 					strcmp(statement, "dcl_input_control_point_count") &&
+					strcmp(statement, "dcl_output_control_point_count") &&
 					strcmp(statement, "dcl_tessellator_domain") &&
-					!(shader->eShaderType == DOMAIN_SHADER && !strcmp(statement, "dcl_input")))
+					strcmp(statement, "dcl_tessellator_partitioning") &&
+					strcmp(statement, "dcl_tessellator_output_primitive") &&
+					strcmp(statement, "dcl_hs_max_tessfactor") &&
+					strcmp(statement, "dcl_hs_fork_phase_instance_count") &&
+					strcmp(statement, "dcl_hs_join_phase_instance_count") &&
+					!((shader->eShaderType == DOMAIN_SHADER || isHull) && !strcmp(statement, "dcl_input")))
 				{
 					// Other declarations, unforeseen.
 					sprintf(buffer, "// Needs manual fix for instruction:\n");
@@ -6832,6 +7240,11 @@ public:
 			}//dx9
 			else
 			{
+				if (!instr)
+				{
+					logDecompileError("Unexpected instruction without decoded phase: " + string(statement));
+					return;
+				}
 				if (shader->eShaderType == PIXEL_SHADER && (instr->eOpcode == OPCODE_LD_UAV_TYPED || instr->eOpcode == OPCODE_LD_UAV_TYPED_S ||
 					((instr->eOpcode == OPCODE_LD_RAW || instr->eOpcode == OPCODE_LD_STRUCTURED ||
 					  instr->eOpcode == OPCODE_LD_RAW_S || instr->eOpcode == OPCODE_LD_STRUCTURED_S) &&
@@ -6843,8 +7256,12 @@ public:
 					appendOutput(("  if (_write" + to_string(splitStore) + ") {\n").c_str());
 					splitStore = 0;
 				}
-				if (!mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && (instr->eOpcode == OPCODE_RET || instr->eOpcode == OPCODE_RETC))
+				if (!mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && (instr->eOpcode == OPCODE_RET || (!isHull && instr->eOpcode == OPCODE_RETC)))
+				{
 					appendOutput(mOutputAssignments.c_str());
+					if (isHull && !mInHullPatchFunc && instr->eOpcode == OPCODE_RET)
+						ctrlReturned = true;
+				}
 				// Only fold AND into a select while the preceding comparison still defines the mask.
 				if (instr->eOpcode != OPCODE_AND)
 					mBooleanRegisters.clear();
@@ -9230,7 +9647,17 @@ public:
 						break;
 
 					case OPCODE_RET:
-						if (iNr + 1 < inst_count)
+						if (mInHullPatchFunc)
+						{
+							if (iNr + 1 < inst_count)
+							{
+								if (mHullPhaseInstanced)
+									appendOutput("  continue;\n");
+								else if (hullPhaseDoWhile)
+									appendOutput("  break;\n");
+							}
+						}
+						else if (!isHull && iNr + 1 < inst_count)
 							appendOutput("  return;\n");
 						break;
 
@@ -9249,8 +9676,19 @@ public:
 							applySwizzle(".x", op1);
 							test = "asuint(" + ci(op1) + (instr->eBooleanTestType == INSTRUCTION_TEST_ZERO ? ") == 0" : ") != 0");
 						}
-						sprintf(buffer, "  if (%s) return;\n", test.c_str());
-						appendOutput(buffer);
+						if (isHull && !mInHullPatchFunc)
+						{
+							appendOutput(("  if (" + test + ")\n" + mOutputAssignments).c_str());
+						}
+						else if (isHull && mInHullPatchFunc)
+						{
+							appendOutput((mHullPhaseInstanced ? "  if (" + test + ") continue;\n" : "  if (" + test + ") break;\n").c_str());
+						}
+						else
+						{
+							sprintf(buffer, "  if (%s) return;\n", test.c_str());
+							appendOutput(buffer);
+						}
 						break;
 					}
 
@@ -9302,6 +9740,18 @@ public:
 
 		if (iNr != inst_count) logDecompileError("Disassembly ended before all instructions were translated");
 
+		if (isHull)
+		{
+			if (inSubPhase) appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+			if (!mInHullPatchFunc)
+			{
+				if (!ctrlReturned && !mOutputAssignments.empty()) appendOutput(mOutputAssignments.c_str());
+				appendOutput(("}\n\n" + mHullPatchFuncHeader).c_str());
+				mInHullPatchFunc = true;
+			}
+			appendOutput(mHullPatchFuncFooter.c_str());
+		}
+
 		// Moved this out of Opcode_ret, because it's possible to have more than one ret
 		// in a shader.  This is the last of a given shader, which seems more correct.
 		// This fixes the double injection of "injectedScreenPos : SV_Position"
@@ -9331,7 +9781,7 @@ public:
 				return;
 			}
 			if (!strncmp(statement, "vs_", 3) ||
-				!strncmp(statement, "hs_", 3) ||
+				(!strncmp(statement, "hs_", 3) && isdigit((unsigned char)statement[3])) ||
 				!strncmp(statement, "ds_", 3) ||
 				!strncmp(statement, "gs_", 3) ||
 				!strncmp(statement, "ps_", 3) ||
@@ -9406,7 +9856,7 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		Shader *shader = decoded.get();
 		if (!shader) return string();
 		d.model51 = shader->ui32MajorVersion == 5 && shader->ui32MinorVersion == 1;
-		if (!shader->dx9Shader && !params.ZeroOutput && shader->asPhase[MAIN_PHASE].ppsInst[0].empty())
+		if (!shader->dx9Shader && !params.ZeroOutput && shader->eShaderType != HULL_SHADER && shader->asPhase[MAIN_PHASE].ppsInst[0].empty())
 			throw runtime_error("No instructions in the main shader phase");
 
 		if (shader->dx9Shader)

@@ -606,6 +606,13 @@ const uint32_t* DecodeDeclaration(Shader* psShader, const uint32_t* pui32Token, 
             psDecl->value.aui32HullPhaseInstanceInfo[1] = pui32Token[1];
 			break;
 		}
+		case OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
+		{
+            ASSERT(psShader->asPhase[HS_JOIN_PHASE].ui32InstanceCount != 0);//Check for wrapping when we decrement.
+			psDecl->value.aui32HullPhaseInstanceInfo[0] = psShader->asPhase[HS_JOIN_PHASE].ui32InstanceCount-1;
+            psDecl->value.aui32HullPhaseInstanceInfo[1] = pui32Token[1];
+			break;
+		}
 		case OPCODE_CUSTOMDATA:
 		{
 			ui32TokenLength = pui32Token[1];
@@ -1074,7 +1081,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
 			if (eOpcode != OPCODE_SAMPLE_B)
 			{
 				MarkTextureAsShadow(psShader->sInfo,
-					psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+					psShader->asPhase[psShader->eShaderType == HULL_SHADER ? HS_GLOBAL_DECL : MAIN_PHASE].ppsDecl[0],
 					&psInst->asOperands[2]);
 			}
 
@@ -1095,7 +1102,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
 			if (eOpcode != OPCODE_SAMPLE_D)
 			{
 				MarkTextureAsShadow(psShader->sInfo,
-					psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+					psShader->asPhase[psShader->eShaderType == HULL_SHADER ? HS_GLOBAL_DECL : MAIN_PHASE].ppsDecl[0],
 					&psInst->asOperands[3]);
 			}
             break;
@@ -1112,7 +1119,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
             if (eOpcode == OPCODE_GATHER4_C_S || eOpcode == OPCODE_SAMPLE_C_LZ_S)
             {
                 MarkTextureAsShadow(psShader->sInfo,
-                    psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+                    psShader->asPhase[psShader->eShaderType == HULL_SHADER ? HS_GLOBAL_DECL : MAIN_PHASE].ppsDecl[0],
                     &psInst->asOperands[3]);
             }
             break;
@@ -1127,7 +1134,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
             if (eOpcode == OPCODE_GATHER4_PO_C_S || eOpcode == OPCODE_SAMPLE_C_CL_S)
             {
                 MarkTextureAsShadow(psShader->sInfo,
-                    psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+                    psShader->asPhase[psShader->eShaderType == HULL_SHADER ? HS_GLOBAL_DECL : MAIN_PHASE].ppsDecl[0],
                     &psInst->asOperands[eOpcode == OPCODE_GATHER4_PO_C_S ? 4 : 3]);
             }
             break;
@@ -1364,6 +1371,8 @@ const uint32_t* DecodeHullShader(const uint32_t* pui32Tokens, Shader* psShader)
 	const uint32_t* pui32CurrentToken = pui32Tokens;
 	const uint32_t ui32ShaderLength = psShader->ui32ShaderLength;
 
+	psShader->asPhase[HS_GLOBAL_DECL].ppsDecl.resize(1);
+	psShader->asPhase[HS_GLOBAL_DECL].ppsInst.resize(1);
 	std::vector<Declaration> &psDecl = psShader->asPhase[HS_GLOBAL_DECL].ppsDecl[0];
 	psShader->asPhase[HS_GLOBAL_DECL].ui32InstanceCount = 1;
 
