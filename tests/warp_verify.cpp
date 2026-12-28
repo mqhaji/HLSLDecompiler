@@ -712,27 +712,18 @@ static void ParseDisassembly(const std::vector<uint8_t>& bc, ShaderMeta& meta) {
       }
     }
     if (StartsWith(op, "atomic_") || StartsWith(op, "imm_atomic_")) {
-      if (StartsWith(op, "imm_atomic_alloc") || StartsWith(op, "imm_atomic_consume")) {
-        size_t u = t.find(" u");
-        if (u != std::string::npos) {
-          size_t q = u + 2;
-          int s = ParseIntAfter(t, q);
-          if (s >= 0) {
-            for (auto& kv : meta.bindings) {
-              if (kv.first.kind == BindingKind::UAV && kv.first.bindPoint == static_cast<uint32_t>(s))
-                kv.second.isCounterUav = true;
-            }
-          }
-        }
-      } else {
-        size_t u = t.find(" u");
-        if (u != std::string::npos) {
-          size_t q = u + 2;
-          int s = ParseIntAfter(t, q);
-          if (s >= 0) {
-            for (auto& kv : meta.bindings) {
-              if (kv.first.kind == BindingKind::UAV && kv.first.bindPoint == static_cast<uint32_t>(s))
-                kv.second.isAtomicUav = true;
+      const bool isCnt = StartsWith(op, "imm_atomic_alloc") || StartsWith(op, "imm_atomic_consume");
+      size_t u = t.find(" u");
+      if (u == std::string::npos) u = t.find(" U");
+      if (u != std::string::npos) {
+        size_t q = u + 2;
+        int s = ParseIntAfter(t, q);
+        if (s >= 0) {
+          for (auto& kv : meta.bindings) {
+            if (kv.first.kind != BindingKind::UAV) continue;
+            if (kv.first.bindPoint == static_cast<uint32_t>(s) || (meta.isSm51 && kv.second.shape == SrvUavShape::Structured && isCnt)) {
+              if (isCnt) kv.second.isCounterUav = true;
+              else kv.second.isAtomicUav = true;
             }
           }
         }
@@ -3122,22 +3113,30 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
 
   // SO buffers for VS / GS / DS / HS
   constexpr uint64_t SO_CAP = 65536;
+  constexpr uint64_t SO_FILLED_BYTES = 256;
   std::vector<ComPtr<ID3D12Resource>> soBufs, soRbOrig, soRbNew;
+  std::vector<ComPtr<ID3D12Resource>> soFilledBufs, soFilledRbOrig, soFilledRbNew;
   ComPtr<ID3D12Resource> zeroFill;
   if (meta.stage == ShaderStage::VS || meta.stage == ShaderStage::GS ||
       meta.stage == ShaderStage::DS || meta.stage == ShaderStage::HS) {
-    std::vector<uint8_t> zeros(SO_CAP + 256, 0);
+    std::vector<uint8_t> zeros(SO_CAP, 0);
     zeroFill = ctx.CreateUploadFilled(zeros.data(), zeros.size());
     for (int i = 0; i < 4; ++i) {
       if (soStrides[i] == 0) {
         soBufs.push_back(nullptr);
         soRbOrig.push_back(nullptr);
         soRbNew.push_back(nullptr);
+        soFilledBufs.push_back(nullptr);
+        soFilledRbOrig.push_back(nullptr);
+        soFilledRbNew.push_back(nullptr);
         continue;
       }
-      soBufs.push_back(ctx.CreateBuffer(SO_CAP + 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
-      soRbOrig.push_back(ctx.CreateBuffer(SO_CAP + 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
-      soRbNew.push_back(ctx.CreateBuffer(SO_CAP + 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+      soBufs.push_back(ctx.CreateBuffer(SO_CAP, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON));
+      soRbOrig.push_back(ctx.CreateBuffer(SO_CAP, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+      soRbNew.push_back(ctx.CreateBuffer(SO_CAP, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+      soFilledBufs.push_back(ctx.CreateBuffer(SO_FILLED_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON));
+      soFilledRbOrig.push_back(ctx.CreateBuffer(SO_FILLED_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+      soFilledRbNew.push_back(ctx.CreateBuffer(SO_FILLED_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
     }
   }
 
@@ -3262,11 +3261,15 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
           D3D12_STREAM_OUTPUT_BUFFER_VIEW sobv[4] = {};
           for (int i = 0; i < 4; ++i) {
             if (!soBufs[i]) continue;
-            ctx.cmd->CopyBufferRegion(soBufs[i].Get(), 0, zeroFill.Get(), 0, SO_CAP + 256);
+            ctx.Barrier(soBufs[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            ctx.Barrier(soFilledBufs[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            ctx.cmd->CopyBufferRegion(soBufs[i].Get(), 0, zeroFill.Get(), 0, SO_CAP);
+            ctx.cmd->CopyBufferRegion(soFilledBufs[i].Get(), 0, zeroFill.Get(), 0, SO_FILLED_BYTES);
             ctx.Barrier(soBufs[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT);
+            ctx.Barrier(soFilledBufs[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT);
             sobv[i].BufferLocation = soBufs[i]->GetGPUVirtualAddress();
             sobv[i].SizeInBytes = SO_CAP;
-            sobv[i].BufferFilledSizeLocation = soBufs[i]->GetGPUVirtualAddress() + SO_CAP;
+            sobv[i].BufferFilledSizeLocation = soFilledBufs[i]->GetGPUVirtualAddress();
           }
           ctx.cmd->SOSetTargets(0, 4, sobv);
           if (meta.stage == ShaderStage::VS) {
@@ -3282,11 +3285,16 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
             ctx.cmd->IASetPrimitiveTopology(meta.gsTopo);
             ctx.cmd->DrawInstanced(6, 1, 0, 0);
           }
+          D3D12_STREAM_OUTPUT_BUFFER_VIEW nullSobv[4] = {};
+          ctx.cmd->SOSetTargets(0, 4, nullSobv);
           for (int i = 0; i < 4; ++i) {
             if (!soBufs[i]) continue;
             ctx.Barrier(soBufs[i].Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            ctx.cmd->CopyBufferRegion((isOrig ? soRbOrig[i] : soRbNew[i]).Get(), 0, soBufs[i].Get(), 0, SO_CAP + 256);
-            ctx.Barrier(soBufs[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            ctx.Barrier(soFilledBufs[i].Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ctx.cmd->CopyBufferRegion((isOrig ? soRbOrig[i] : soRbNew[i]).Get(), 0, soBufs[i].Get(), 0, SO_CAP);
+            ctx.cmd->CopyBufferRegion((isOrig ? soFilledRbOrig[i] : soFilledRbNew[i]).Get(), 0, soFilledBufs[i].Get(), 0, SO_FILLED_BYTES);
+            ctx.Barrier(soBufs[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            ctx.Barrier(soFilledBufs[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
           }
         }
       }
@@ -3327,10 +3335,12 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
       }
     };
 
-    if (!ctx.ResetCmd()) { overall.status = CompareResult::SKIP; overall.detail = "ResetCmd trial failed"; return overall; }
+    if (!ctx.ResetCmd()) { overall.status = CompareResult::SKIP; overall.detail = "ResetCmd trial orig failed"; return overall; }
     recordRun(true);
+    if (!ctx.ExecuteAndWait()) { overall.status = CompareResult::SKIP; overall.detail = "ExecuteAndWait trial orig failed"; return overall; }
+    if (!ctx.ResetCmd()) { overall.status = CompareResult::SKIP; overall.detail = "ResetCmd trial new failed"; return overall; }
     recordRun(false);
-    if (!ctx.ExecuteAndWait()) { overall.status = CompareResult::SKIP; overall.detail = "ExecuteAndWait trial failed"; return overall; }
+    if (!ctx.ExecuteAndWait()) { overall.status = CompareResult::SKIP; overall.detail = "ExecuteAndWait trial new failed"; return overall; }
 
     const uint32_t effMaxUlp = meta.refactoringAllowed ? std::max(maxUlp, refactorUlp) : maxUlp;
     // Compare UAVs
@@ -3406,13 +3416,20 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
       for (int i = 0; i < 4; ++i) {
         if (!soBufs[i]) continue;
         CompareResult part;
+        void* pfa = nullptr; void* pfb = nullptr;
+        D3D12_RANGE rrf = {0, 4};
+        soFilledRbOrig[i]->Map(0, &rrf, &pfa);
+        soFilledRbNew[i]->Map(0, &rrf, &pfb);
+        uint32_t fa = 0, fb = 0;
+        std::memcpy(&fa, pfa, 4);
+        std::memcpy(&fb, pfb, 4);
+        D3D12_RANGE wr = {0, 0};
+        soFilledRbOrig[i]->Unmap(0, &wr);
+        soFilledRbNew[i]->Unmap(0, &wr);
         void* pa = nullptr; void* pb = nullptr;
-        D3D12_RANGE rr = {0, static_cast<SIZE_T>(SO_CAP + 256)};
+        D3D12_RANGE rr = {0, static_cast<SIZE_T>(SO_CAP)};
         soRbOrig[i]->Map(0, &rr, &pa);
         soRbNew[i]->Map(0, &rr, &pb);
-        uint32_t fa = 0, fb = 0;
-        std::memcpy(&fa, static_cast<const uint8_t*>(pa) + SO_CAP, 4);
-        std::memcpy(&fb, static_cast<const uint8_t*>(pb) + SO_CAP, 4);
         std::string lbl = "so" + std::to_string(i) + "(t" + std::to_string(trial) + ")";
         if (fa != fb) {
           part.status = CompareResult::FAIL;
@@ -3429,7 +3446,6 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
             CompareDwords(&da[d], &db[d], 1, isF, effMaxUlp, meta.hasMin16Float, lbl + "[" + std::to_string(d) + "]", part);
           }
         }
-        D3D12_RANGE wr = {0, 0};
         soRbOrig[i]->Unmap(0, &wr);
         soRbNew[i]->Unmap(0, &wr);
         MergeCompare(overall, part);

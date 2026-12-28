@@ -566,10 +566,16 @@ uint32_t ShaderVarSize(ShaderVarType* psType, uint32_t* singularSize)
 	if(psType->Class == SVC_STRUCT)
 	{
 		for(m=0; m < psType->MemberCount; ++m)
-			thisSize += ShaderVarSize(psType->Members + m, NULL);
+		{
+			uint32_t end = psType->Members[m].Offset + ShaderVarSize(psType->Members + m, NULL);
+			if(end > thisSize) thisSize = end;
+		}
 	}
 	else
-		thisSize = psType->Columns * psType->Rows * 4;
+	{
+		uint32_t elemBytes = (psType->Type == SVT_DOUBLE) ? 8 : 4;
+		thisSize = psType->Columns * psType->Rows * elemBytes;
+	}
 
 	if(singularSize)
 		*singularSize = thisSize;

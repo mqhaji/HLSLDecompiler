@@ -92,7 +92,17 @@ $cases = @(
     @("hs_5_0", "eq_hs_join_phase"),
     @("cs_5_1", "eq_cs_sm51_uav_arrays"),
     @("ps_5_0", "eq_ps_uint_rt_depth_le"),
-    @("ps_5_0", "eq_ps_interface_array")
+    @("ps_5_0", "eq_ps_interface_array"),
+    @("vs_5_1", "eq_vs51_int_and_arrays"),
+    @("gs_5_0", "eq_gs_lineadj_vp_rt"),
+    @("gs_5_0", "eq_gs_triadj_points"),
+    @("ps_5_0", "eq_ps_minprec_mix"),
+    @("cs_5_0", "eq_cs_doubles_adv"),
+    @("cs_5_0", "eq_cs_append_consume"),
+    @("cs_5_1", "eq_cs_sm51_counter_arr"),
+    @("cs_5_0", "eq_cs_nested_sb"),
+    @("cs_5_0", "eq_cs_multi_x_and_sub"),
+    @("hs_5_0", "eq_hs_int_x0")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {

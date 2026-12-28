@@ -1541,4 +1541,242 @@ float4 eq_ps_interface_array(float4 col : COLOR0) : SV_Target0 {
     }
     return a;
 }
+
+#elif defined(EQ_VS51_INT_AND_ARRAYS)
+struct EqC1Cb { float4 scale; uint4 mask; };
+ConstantBuffer<EqC1Cb> eqC1Cb[2] : register(b0, space1);
+StructuredBuffer<float4> eqC1Sb[2] : register(t0, space2);
+struct EqC1VsIn {
+    float4 pos : POSITION0;
+    int4 iv : TEXCOORD0;
+    uint2 uv : TEXCOORD1;
+};
+struct EqC1VsOut {
+    float4 pos : SV_Position;
+    nointerpolation int4 iv : TEXCOORD0;
+    nointerpolation uint2 uv : TEXCOORD1;
+    float4 val : COLOR0;
+};
+EqC1VsOut eq_vs51_int_and_arrays(EqC1VsIn i, uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    EqC1VsOut o;
+    uint idx = (vid + iid) & 1u;
+    float4 s = eqC1Cb[NonUniformResourceIndex(idx)].scale;
+    float4 d = eqC1Sb[NonUniformResourceIndex(idx)][vid & 3u];
+    o.pos = i.pos + d * s;
+    o.iv = i.iv + int4((int)vid, -(int)iid, 1, -2);
+    o.uv = i.uv ^ eqC1Cb[NonUniformResourceIndex(idx)].mask.xy;
+    o.val = d + s;
+    return o;
+}
+
+#elif defined(EQ_GS_LINEADJ_VP_RT)
+struct EqGsAdjIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct EqGsLineOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    uint vp : SV_ViewportArrayIndex;
+    uint rt : SV_RenderTargetArrayIndex;
+};
+[maxvertexcount(4)]
+void eq_gs_lineadj_vp_rt(lineadj EqGsAdjIn input[4], inout LineStream<EqGsLineOut> ls) {
+    EqGsLineOut o;
+    o.pos = input[0].pos + input[1].pos * 0.25;
+    o.uv = input[2].uv;
+    o.vp = 0u;
+    o.rt = 1u;
+    ls.Append(o);
+    o.pos = input[3].pos;
+    o.uv = input[0].uv + input[1].uv;
+    o.vp = 1u;
+    o.rt = 0u;
+    ls.Append(o);
+    ls.RestartStrip();
+    o.pos = input[2].pos;
+    o.uv = input[3].uv;
+    o.vp = 0u;
+    o.rt = 0u;
+    ls.Append(o);
+    o.pos = input[1].pos;
+    o.uv = input[2].uv * 0.5;
+    o.vp = 1u;
+    o.rt = 1u;
+    ls.Append(o);
+    ls.RestartStrip();
+}
+
+#elif defined(EQ_GS_TRIADJ_POINTS)
+struct EqGsTriAdjIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct EqGsPtOut { float4 pos : SV_Position; float4 col : COLOR0; };
+[maxvertexcount(3)]
+void eq_gs_triadj_points(triangleadj EqGsTriAdjIn input[6], inout PointStream<EqGsPtOut> ps) {
+    EqGsPtOut o;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        o.pos = input[i * 2].pos + input[i * 2 + 1].pos * 0.5;
+        o.col = float4(input[i * 2].uv, input[i * 2 + 1].uv);
+        ps.Append(o);
+    }
+}
+
+#elif defined(EQ_PS_MINPREC_MIX)
+Texture2D<float4> eqMpTex : register(t0);
+SamplerState eqMpSamp : register(s0);
+cbuffer EqMpCb : register(b0) {
+    min16float4 mfA;
+    min16float4 mfB;
+    min16int4 miA;
+    min16uint4 muA;
+    float4 fScale;
+};
+float4 eq_ps_minprec_mix(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+    min16float4 s = (min16float4)eqMpTex.Sample(eqMpSamp, uv);
+    min16float4 l = (min16float4)eqMpTex.Load(int3(int2(p.xy) & 7, 0));
+    min16float4 m = mad(mfA, s, mfB) + l;
+    min16float d = dot(m.xyz, mfB.xyz);
+    min16float2 sc;
+    sincos(m.x, sc.x, sc.y);
+    min16float4 q = m / (mfB + (min16float4)2.0);
+    min16float4 sel = (miA > (min16int4)0) ? q : (m + min16float4(sc, d, 0.0));
+    min16int4 iv = (miA * (min16int4)3) + min16int4(muA & (min16uint4)7);
+    min16float2 dv = ddx(sel.xy) + ddy(sel.zw);
+    return (float4)sel * fScale + float4((float4)iv) * 0.0625 + float4(dv, 0.0, 0.0);
+}
+
+#elif defined(EQ_CS_DOUBLES_ADV)
+// Uses cbuffer constants for 2.0/1000.0 to avoid FXC 10.1's .zw IMMEDIATE64 quirk.
+cbuffer EqDblAdvCb : register(b0) {
+    double3 d3;
+    double4 d4;
+    double dArr[4];
+    double dTwo;
+    double dLim;
+    uint dIdx;
+};
+RWStructuredBuffer<double4> eqDOut : register(u0);
+RWStructuredBuffer<uint4> eqDConv : register(u1);
+[numthreads(4, 1, 1)]
+void eq_cs_doubles_adv(uint3 tid : SV_DispatchThreadID) {
+    uint k = (dIdx + tid.x) & 3u;
+    double x = dArr[k] + d3.x;
+    double y = d3.y * d3.z + (double)tid.x;
+    double q = x / (abs(y) + 1.5);
+    double r = rcp(abs(d4.w) + dTwo);
+    double f = fma(q, d4.x, r);
+    double sel = (d4.y >= d4.z) ? (f + d4.x) : (q - r);
+    int si = (int)clamp(sel, -dLim, dLim);
+    uint ui = (uint)clamp(abs(sel), 0.0, dLim);
+    double rt = (double)si + (double)ui;
+    eqDOut[tid.x] = double4(q, r, f, sel + rt);
+    eqDConv[tid.x] = uint4((uint)si, ui, (uint)dIdx, k);
+}
+
+#elif defined(EQ_CS_APPEND_CONSUME)
+struct EqAcItem { float4 v; uint tag; };
+cbuffer EqAcCb : register(b0) { uint mode; };
+AppendStructuredBuffer<EqAcItem> eqAppBuf : register(u0);
+ConsumeStructuredBuffer<EqAcItem> eqConBuf : register(u1);
+RWStructuredBuffer<EqAcItem> eqCntBuf : register(u2);
+RWStructuredBuffer<EqAcItem> eqDecBuf : register(u3);
+[numthreads(4, 1, 1)]
+void eq_cs_append_consume(uint3 tid : SV_DispatchThreadID) {
+    if (all(tid == 0u)) {
+        EqAcItem it = eqConBuf.Consume();
+        it.v += 1.0;
+        it.tag ^= mode;
+        eqAppBuf.Append(it);
+        uint c0 = eqCntBuf.IncrementCounter();
+        uint c1 = eqDecBuf.DecrementCounter();
+        eqCntBuf[0].v = it.v + float4(c0, c1, 0, 0);
+        eqCntBuf[0].tag = it.tag + c0;
+        eqDecBuf[0].tag = c1;
+    }
+}
+
+#elif defined(EQ_CS_SM51_COUNTER_ARR)
+struct EqAc51Item { float4 v; uint tag; };
+cbuffer EqAc51Cb : register(b0) { uint mode; };
+RWStructuredBuffer<EqAc51Item> eqCntArr[2] : register(u0, space1);
+[numthreads(4, 1, 1)]
+void eq_cs_sm51_counter_arr(uint3 tid : SV_DispatchThreadID) {
+    if (all(tid == 0u)) {
+        uint idx = mode & 1u;
+        uint c = eqCntArr[NonUniformResourceIndex(idx)].IncrementCounter();
+        eqCntArr[NonUniformResourceIndex(idx)][0].tag = c;
+        eqCntArr[NonUniformResourceIndex(idx)][0].v = float4(c, 1, idx, 2);
+    }
+}
+
+#elif defined(EQ_CS_NESTED_SB)
+struct EqInner {
+    row_major float3x4 xform;
+    bool enabled;
+    double weight;
+};
+struct EqOuter {
+    float4 p;
+    EqInner inner;
+    uint flags;
+};
+StructuredBuffer<EqOuter> eqNestedIn : register(t0);
+RWStructuredBuffer<float4> eqNestedOut : register(u0);
+cbuffer EqNestedCb : register(b0) { uint baseIdx; };
+[numthreads(4, 1, 1)]
+void eq_cs_nested_sb(uint3 tid : SV_DispatchThreadID) {
+    EqOuter o = eqNestedIn[baseIdx + tid.x];
+    float3 t = mul(o.inner.xform, o.p);
+    float w = o.inner.enabled ? (float)o.inner.weight : -1.0;
+    eqNestedOut[tid.x] = float4(t, w + (float)o.flags);
+}
+
+#elif defined(EQ_CS_MULTI_X_AND_SUB)
+cbuffer EqMultiXCb : register(b0) { uint k0; uint k1; float bias; };
+RWStructuredBuffer<float4> eqMxOut : register(u0);
+float4 EqSubWithX(uint a, float b) {
+    float fa[4] = { 1.5, 2.5, 3.5, 4.5 };
+    uint ia[4] = { 1u, 2u, 3u, 4u };
+    fa[a & 3u] += b;
+    ia[(a + 1u) & 3u] = a + 5u;
+    return float4(fa[(a + 2u) & 3u], (float)ia[a & 3u], (float)ia[(a + 1u) & 3u], fa[a & 3u]);
+}
+[numthreads(4, 1, 1)]
+void eq_cs_multi_x_and_sub(uint3 tid : SV_DispatchThreadID) {
+    float fa[4] = { 0.5, 1.5, 2.5, 3.5 };
+    uint ia[4] = { 2u, 3u, 4u, 5u };
+    uint i0 = (k0 + tid.x) & 3u;
+    uint i1 = (k1 + tid.x) & 3u;
+    fa[i0] = bias + (float)tid.x;
+    ia[i1] = i0 + 7u;
+    float4 s;
+    [call] switch (i0 & 1u) {
+        case 0: s = EqSubWithX(i0, fa[i1]); break;
+        default: s = EqSubWithX(i1, fa[i0]); break;
+    }
+    eqMxOut[tid.x] = s + float4(fa[(i0 + 1u) & 3u], (float)ia[(i1 + 2u) & 3u], (float)ia[i1], fa[i0]);
+}
+
+#elif defined(EQ_HS_INT_X0)
+struct EqHsXIn { float4 pos : POSITION0; uint id : TEXCOORD0; };
+struct EqHsXOut { float4 pos : POSITION0; uint id : TEXCOORD0; };
+struct EqHsXPatch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; uint tag : TAG0; };
+EqHsXPatch EqHsXPC(InputPatch<EqHsXIn, 3> ip, OutputPatch<EqHsXOut, 3> op) {
+    EqHsXPatch o;
+    uint arr[3] = { 1u, 2u, 3u };
+    arr[op[0].id % 3u] = op[1].id + 4u;
+    [unroll] for (uint i = 0; i < 3; ++i) o.edges[i] = max(1.0, (float)arr[i]);
+    o.inside = max(1.0, (float)arr[op[2].id % 3u]);
+    o.tag = arr[0] ^ arr[1] ^ arr[2];
+    return o;
+}
+[domain("tri")]
+[partitioning("integer")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("EqHsXPC")]
+EqHsXOut eq_hs_int_x0(InputPatch<EqHsXIn, 3> ip, uint id : SV_OutputControlPointID) {
+    EqHsXOut o;
+    uint arr[3] = { 1u, 2u, 3u };
+    arr[id] = ip[id].id + 1u;
+    o.pos = ip[id].pos + float4((float)arr[(id + 1u) % 3u], 0, 0, 0);
+    o.id = arr[id];
+    return o;
+}
 #endif

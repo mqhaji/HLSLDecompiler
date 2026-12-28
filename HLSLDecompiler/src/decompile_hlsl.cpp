@@ -114,6 +114,7 @@ struct BufferEntry
 	bool signedInteger = false;
 	bool boolean = false;
 	bool isDouble = false;
+	int doubleElems = 0;
 	// Outer to inner array strides, in constant registers.
 	vector<int> strides;
 };
@@ -575,6 +576,7 @@ public:
 	bool mMultiStreamGS = false;
 	bool mIntegerICB = false;
 	set<uint32_t> mIntegerIndexableTemps;
+	set<uint32_t> mIntegerOutputs;
 	bool multiThreadGroup = false;
 
 	// A one-element array starts a fresh signature register without changing interpolation.
@@ -629,6 +631,7 @@ public:
 
 	void WriteGeometrySignature(Shader *shader)
 	{
+		mIntegerOutputs.clear();
 		const ShaderInfo &info = *shader->sInfo;
 		string primitive, args, attributes, locals;
 		int vertices = 0;
@@ -719,6 +722,10 @@ public:
 		mMultiStreamGS = byStream.size() > 1 || (byStream.size() == 1 && byStream.begin()->first != 0);
 
 		set<uint32_t> declaredOutputs;
+		for (const auto &entry : byStream)
+			for (const auto &param : entry.second)
+				if (param.ui32Register < 32 && param.eComponentType != INOUT_COMPONENT_FLOAT32)
+					mIntegerOutputs.insert(param.ui32Register);
 		string streamParams, vertexLocals;
 		for (const auto &entry : byStream)
 		{
@@ -744,9 +751,12 @@ public:
 				string slot = to_string(param.ui32Register);
 				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (separate.count(i) ? "[1] : " : " : ") + param.SemanticName + to_string(param.ui32SemanticIndex) + ";\n";
 				if (separate.count(i)) field += "[0]";
-				if (declaredOutputs.insert(param.ui32Register).second) locals += "  float4 o" + slot + " = 0;\n";
+				const bool isIntReg = mIntegerOutputs.count(param.ui32Register) != 0;
+				if (declaredOutputs.insert(param.ui32Register).second)
+					locals += string(isIntReg ? "  uint4 o" : "  float4 o") + slot + " = 0;\n";
 				string value = "o" + slot + "." + mask;
-				if (type != "float") value = "as" + type + "(" + value + ")";
+				if (isIntReg && type == "float") value = "asfloat(" + value + ")";
+				else if (type != "float") value = "as" + type + "(" + value + ")";
 				assignments += "  " + varName + "." + field + " = " + value + ";\n";
 			}
 			declarations += "};\n";
@@ -925,6 +935,7 @@ public:
 
 	void WriteHullSignature(Shader *shader)
 	{
+		mIntegerOutputs.clear();
 		mOutputRegisterType.clear();
 		mRemappedOutputRegisters.clear();
 		mSV_Position.clear();
@@ -1025,6 +1036,12 @@ public:
 		set<uint32_t> declaredCtrlOut;
 		if (info.ui32NumOutputSignatures)
 		{
+			for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
+			{
+				const auto &p = info.psOutputSignatures[i];
+				if (p.ui32Register < 32 && p.eComponentType != INOUT_COMPONENT_FLOAT32)
+					mIntegerOutputs.insert(p.ui32Register);
+			}
 			const auto sep = SeparateFields(info.psOutputSignatures, info.ui32NumOutputSignatures);
 			declarations += "struct HSOutput {\n";
 			ctrlReturn += "  {\n  HSOutput _out = (HSOutput)0;\n";
@@ -1041,10 +1058,12 @@ public:
 				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sep.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
 				if (sep.count(i)) field += "[0]";
 				outSlots = max(outSlots, p.ui32Register + 1);
+				const bool isIntReg = mIntegerOutputs.count(p.ui32Register) != 0;
 				if (declaredCtrlOut.insert(p.ui32Register).second)
-					ctrlLocals += "  float4 o" + to_string(p.ui32Register) + " = 0;\n";
+					ctrlLocals += string(isIntReg ? "  uint4 o" : "  float4 o") + to_string(p.ui32Register) + " = 0;\n";
 				string outVal = "o" + to_string(p.ui32Register) + "." + mask;
-				if (type != "float") outVal = "as" + type + "(" + outVal + ")";
+				if (isIntReg && type == "float") outVal = "asfloat(" + outVal + ")";
+				else if (type != "float") outVal = "as" + type + "(" + outVal + ")";
 				ctrlReturn += "  _out." + field + " = " + outVal + ";\n";
 				string opVal = "op[j]." + field;
 				if (type != "float") opVal = "asfloatbits(" + opVal + ")";
@@ -1192,6 +1211,7 @@ public:
 		if (shader->eShaderType == GEOMETRY_SHADER) return WriteGeometrySignature(shader);
 		if (shader->eShaderType == DOMAIN_SHADER) return WriteDomainSignature(shader);
 		if (shader->eShaderType == HULL_SHADER) return WriteHullSignature(shader);
+		mIntegerOutputs.clear();
 		string attributes, args, generatedInputs, locals, subGlobals, subForwardDecls;
 		const ShaderInfo &info = *shader->sInfo;
 		if (mHasSubroutines)
@@ -2471,7 +2491,18 @@ public:
 			e.components = last >= '1' && last <= '4' ? last - '0' : 1;
 		}
 		if (e.isDouble && !e.matrix)
-			e.components *= 2;
+		{
+			e.doubleElems = e.components;
+			if (e.doubleElems > 2)
+			{
+				e.vectors = 2;
+				e.components = 4;
+			}
+			else
+			{
+				e.components = e.doubleElems * 2;
+			}
+		}
 	}
 
 	static string BufferField(const BufferEntry &e, const string &swizzle, string index)
@@ -2526,9 +2557,13 @@ public:
 
 		if (e.isDouble)
 		{
-			if (e.components <= 2)
+			if (e.doubleElems <= 1)
 				return "asfloat(_d2u(" + base + ")." + swizzle + ")";
-			return "asfloat(uint4(_d2u(" + base + ".x), _d2u(" + base + ".y))." + swizzle + ")";
+			if (e.matrixRow == 0)
+				return "asfloat(uint4(_d2u(" + base + ".x), _d2u(" + base + ".y))." + swizzle + ")";
+			if (e.doubleElems == 3)
+				return "asfloat(_d2u(" + base + ".z)." + swizzle + ")";
+			return "asfloat(uint4(_d2u(" + base + ".z), _d2u(" + base + ".w))." + swizzle + ")";
 		}
 		if (e.matrix && index.empty())
 		{
@@ -3119,9 +3154,12 @@ public:
 						e.Name = baseName + "[" + to_string(element) + "]";
 					for (int row = 0; row < e.vectors; ++row)
 					{
-						e.matrixRow = row;
+						BufferEntry rowEntry = e;
+						rowEntry.matrixRow = row;
+						if (rowEntry.isDouble && !rowEntry.matrix && rowEntry.doubleElems > 2)
+							rowEntry.components = (row == 0) ? 4 : (rowEntry.doubleElems - 2) * 2;
 						int key = (bufferRegister << 16) + offset + (element * e.vectors + row) * 16;
-						mCBufferData[key] = e;
+						mCBufferData[key] = rowEntry;
 						if (structLevel >= 0)
 							pendingStructAttributes.back().push_back(key);
 					}
@@ -3446,7 +3484,9 @@ public:
 			idx[pos++] = map[*strPos++ - 'w'];
 
 		// Scalar system values have no source swizzle, even when the destination is .y or .zw.
-		if (!strcmp(right, "vPrim") || !strcmp(right, "vGSInstanceID") || !strcmp(right, "vCoverage") || !strcmp(right, "vThreadIDInGroupFlattened"))
+		if (!strcmp(right, "vPrim") || !strcmp(right, "vGSInstanceID") || !strcmp(right, "vCoverage") ||
+			!strcmp(right, "vThreadIDInGroupFlattened") || !strcmp(right, "vOutputControlPointID") ||
+			!strcmp(right, "vForkInstanceID") || !strcmp(right, "vJoinInstanceID") || !strcmp(right, "vInnerCoverage"))
 			strcpy_s(right2, right);
 		// literal?
 		else if (right[0] == 'l')
@@ -6480,6 +6520,108 @@ public:
 		return false;
 	}
 
+	static string RewriteRawStoreValue(string value, size_t width)
+	{
+		string suffix = width == 1 ? "" : to_string(width);
+		bool isPlainReg = false;
+		if (value.size() >= 3 && value[0] == 'r' && isdigit((unsigned char)value[1]))
+		{
+			size_t rd = 0;
+			parseRegNumber(value.c_str() + 1, &rd);
+			size_t dot = 1 + rd;
+			if (dot < value.size() && value[dot] == '.')
+			{
+				size_t rswLen = value.size() - dot - 1;
+				if (rswLen == width && strspn(value.c_str() + dot + 1, "xyzw") == rswLen)
+					isPlainReg = true;
+			}
+		}
+		if (value.compare(0, 12, "asfloatbits(") == 0 && ClosingParen(value, 11) == value.size() - 1)
+			return "(uint" + suffix + ")" + value.substr(11);
+		if (value.compare(0, 12, "asfloat(cmp(") == 0 && value.back() == ')')
+			return value.substr(8, value.size() - 9);
+		if (value.compare(0, 8, "asfloat(") == 0 && ClosingParen(value, 7) == value.size() - 1)
+			return "asuint(" + value.substr(8);
+		if (isPlainReg)
+			return "asuint(" + value + ")";
+		return "asuint((float" + suffix + ")(" + value + "))";
+	}
+
+	bool lineReferencesIntegerOutput(const char *line) const
+	{
+		for (const char *p = line; *p; ++p)
+		{
+			if (*p != 'o' || !isdigit((unsigned char)p[1])) continue;
+			if (p != line && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')) continue;
+			size_t len = 0;
+			unsigned slot = parseRegNumber(p + 1, &len);
+			if (mIntegerOutputs.count(slot) && p[1 + len] == '.') return true;
+			p += len;
+		}
+		return false;
+	}
+
+	string FormatIntegerOutputs(const char *rawLine) const
+	{
+		string line(rawLine);
+		size_t first = line.find_first_not_of(" \t");
+		size_t assignment = string::npos;
+		size_t width = 0;
+		for (size_t i = 0; (i = line.find('o', i)) != string::npos; ++i)
+		{
+			if (i + 1 >= line.size() || !isdigit((unsigned char)line[i + 1])) continue;
+			if (i && (isalnum((unsigned char)line[i - 1]) || line[i - 1] == '_' || line[i - 1] == '.')) continue;
+			size_t digits = 0;
+			unsigned slot = parseRegNumber(line.c_str() + i + 1, &digits);
+			if (!mIntegerOutputs.count(slot)) continue;
+			size_t dot = i + 1 + digits;
+			if (dot >= line.size() || line[dot] != '.') continue;
+			size_t swStart = dot + 1;
+			size_t end = line.find_first_not_of("xyzw", swStart);
+			if (end == string::npos) end = line.size();
+			const size_t swLen = end - swStart;
+			if (swLen == 0 || swLen > 4) continue;
+			if (i == first && line.compare(end, 3, " = ") == 0)
+			{
+				assignment = end + 3;
+				width = swLen;
+				i = end - 1;
+				continue;
+			}
+			if (end < line.size() && line[end] == ')' &&
+				((i >= 6 && line.compare(i - 6, 6, "asint(") == 0) ||
+					(i >= 8 && line.compare(i - 8, 8, "asfloat(") == 0)))
+			{
+				i = end;
+				continue;
+			}
+			if (end < line.size() && line[end] == ')' && i >= 7 && line.compare(i - 7, 7, "asuint(") == 0)
+			{
+				line.erase(end, 1);
+				line.erase(i - 7, 7);
+				i = end - 8;
+				continue;
+			}
+			line.insert(end, ")");
+			line.insert(i, "asfloat(");
+			i = end + 8;
+		}
+		if (assignment != string::npos)
+		{
+			size_t end = line.rfind(';');
+			if (end == string::npos) throw runtime_error("Incomplete integer output assignment");
+			line.replace(assignment, end - assignment, RewriteRawStoreValue(line.substr(assignment, end - assignment), width));
+		}
+		else
+		{
+			size_t eq = line.find(" = asfloat(o");
+			size_t semi = line.rfind(';');
+			if (eq != string::npos && semi != string::npos && ClosingParen(line, eq + 10) == semi - 1)
+				line.replace(eq + 3, 8, "asfloatbits(");
+		}
+		return line;
+	}
+
 	string FormatIntegerIndexableTemps(const char *rawLine) const
 	{
 		string line(rawLine);
@@ -6515,7 +6657,9 @@ public:
 				i = end - 1;
 				continue;
 			}
-			if (end < line.size() && line[end] == ')' && i >= 6 && line.compare(i - 6, 6, "asint(") == 0)
+			if (end < line.size() && line[end] == ')' &&
+				((i >= 6 && line.compare(i - 6, 6, "asint(") == 0) ||
+					(i >= 8 && line.compare(i - 8, 8, "asfloat(") == 0)))
 			{
 				i = end;
 				continue;
@@ -6535,32 +6679,7 @@ public:
 		{
 			size_t end = line.rfind(';');
 			if (end == string::npos) throw runtime_error("Incomplete indexable temp assignment");
-			string value = line.substr(assignment, end - assignment);
-			string suffix = width == 1 ? "" : to_string(width);
-			bool isPlainReg = false;
-			if (value.size() >= 3 && value[0] == 'r' && isdigit((unsigned char)value[1]))
-			{
-				size_t rd = 0;
-				parseRegNumber(value.c_str() + 1, &rd);
-				size_t dot = 1 + rd;
-				if (dot < value.size() && value[dot] == '.')
-				{
-					size_t rswLen = value.size() - dot - 1;
-					if (rswLen == width && strspn(value.c_str() + dot + 1, "xyzw") == rswLen)
-						isPlainReg = true;
-				}
-			}
-			if (value.compare(0, 12, "asfloatbits(") == 0 && ClosingParen(value, 11) == value.size() - 1)
-				value = "(uint" + suffix + ")" + value.substr(11);
-			else if (value.compare(0, 12, "asfloat(cmp(") == 0 && value.back() == ')')
-				value = value.substr(8, value.size() - 9);
-			else if (value.compare(0, 8, "asfloat(") == 0 && ClosingParen(value, 7) == value.size() - 1)
-				value = "asuint(" + value.substr(8);
-			else if (isPlainReg)
-				value = "asuint(" + value + ")";
-			else
-				value = "asuint((float" + suffix + ")(" + value + "))";
-			line.replace(assignment, end - assignment, value);
+			line.replace(assignment, end - assignment, RewriteRawStoreValue(line.substr(assignment, end - assignment), width));
 		}
 		else
 		{
@@ -6577,11 +6696,17 @@ public:
 	void appendOutput(const char* line)
 	{
 		string formatted;
+		string formattedOut;
 		string formatted2;
 		if (!mIntegerIndexableTemps.empty() && lineReferencesIntegerIndexableTemp(line))
 		{
 			formatted = FormatIntegerIndexableTemps(line);
 			line = formatted.c_str();
+		}
+		if (!mIntegerOutputs.empty() && lineReferencesIntegerOutput(line))
+		{
+			formattedOut = FormatIntegerOutputs(line);
+			line = formattedOut.c_str();
 		}
 		if (hasWordTemps && lineReferencesWordTemp(line))
 		{
@@ -6596,8 +6721,10 @@ public:
 			if (eq != string::npos && assignment[2] != '{')
 			{
 				string dst = assignment.substr(2, eq - 2);
-				bool word = dst[0] == 'r' && isdigit((unsigned char)dst[1]) &&
-					(dst.find("_u.") != string::npos || wordLaneMask(parseRegNumber(dst.c_str() + 1)) == 0xFu);
+				bool word = (dst[0] == 'r' && isdigit((unsigned char)dst[1]) &&
+					(dst.find("_u.") != string::npos || wordLaneMask(parseRegNumber(dst.c_str() + 1)) == 0xFu)) ||
+					(dst[0] == 'o' && isdigit((unsigned char)dst[1]) && mIntegerOutputs.count(parseRegNumber(dst.c_str() + 1))) ||
+					(dst[0] == 'x' && isdigit((unsigned char)dst[1]) && mIntegerIndexableTemps.count(parseRegNumber(dst.c_str() + 1)));
 				string type = (word ? "uint" : "float") + swizCount(dst.c_str());
 				formatted = "  { precise " + type + " _exact = " + assignment.substr(eq + 3, assignment.size() - eq - 4)
 					+ " " + dst + " = _exact; }\n";
@@ -7717,6 +7844,7 @@ public:
 						mOutputAssignments.clear();
 						appendOutput(("}\n\n" + mHullPatchFuncHeader).c_str());
 						mInHullPatchFunc = true;
+						mIntegerOutputs.clear();
 					}
 					const bool isFork = !strcmp(statement, "hs_fork_phase");
 					const uint32_t ph = isFork ? HS_FORK_PHASE : HS_JOIN_PHASE;
@@ -8003,7 +8131,8 @@ public:
 							const Operand &dst = instr->asOperands[0];
 							const uint8_t dmask = destLaneMask(dst);
 							if ((dst.eType == OPERAND_TYPE_TEMP && (wordLaneMask(dst.ui32RegisterNumber) & dmask) == dmask) ||
-								(dst.eType == OPERAND_TYPE_INDEXABLE_TEMP && dst.iIndexDims == 2 && mIntegerIndexableTemps.count(dst.aui32ArraySizes[0])))
+								(dst.eType == OPERAND_TYPE_INDEXABLE_TEMP && dst.iIndexDims == 2 && mIntegerIndexableTemps.count(dst.aui32ArraySizes[0])) ||
+								(dst.eType == OPERAND_TYPE_OUTPUT && mIntegerOutputs.count(dst.ui32RegisterNumber)))
 							{
 								applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
 								sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), convertToUInt(op2));
@@ -9225,7 +9354,7 @@ public:
 							strcpy_s(op13, op3);
 							applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
 							applySwizzle(op2, fixImm(op13, instr->asOperands[2]));
-							if (!hasWordTemps && mIntegerIndexableTemps.empty() && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
+							if (!hasWordTemps && mIntegerIndexableTemps.empty() && mIntegerOutputs.empty() && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
 							{
 								sprintf(buffer, "  sincos(%s, %s, %s);\n", ci(op3).c_str(), writeTarget(op1), writeTarget(op2));
 								appendOutput(buffer);
