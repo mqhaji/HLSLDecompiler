@@ -209,6 +209,30 @@ if ($annotated.Substring($plain.Length) -match '(?m)^(?!//)[^\r\n]') {
     throw "Embedded shader source escaped its comments"
 }
 
+# Verify assembled edge-case SM 5.0 opcodes (uaddc, usubb, umul hi-word, umad, dmov, continuec, callc, retc).
+$asmTemplateFull = "$dir\asm_edge_ops_template_full.cso"
+$asmTemplateStripped = "$dir\asm_edge_ops_template_stripped.cso"
+& $Fxc /nologo /T cs_5_0 /E eq_asm_edge_ops_template /DEQ_ASM_EDGE_OPS_TEMPLATE=1 /Fo $asmTemplateFull "$PSScriptRoot\equivalence.hlsl"
+if ($LASTEXITCODE -ne 0) { throw "Failed to compile asm_edge_ops full template" }
+& $Fxc /nologo /T cs_5_0 /E eq_asm_edge_ops_template /DEQ_ASM_EDGE_OPS_TEMPLATE=1 /Qstrip_reflect /Fo $asmTemplateStripped "$PSScriptRoot\equivalence.hlsl"
+if ($LASTEXITCODE -ne 0) { throw "Failed to compile asm_edge_ops stripped template" }
+foreach ($mode in "full", "stripped") {
+    $asmFile = "$dir\asm_edge_ops-cs_5_0-$mode.cso"
+    $asmBin = "$dir\asm_edge_ops-cs_5_0-$mode.bin"
+    $asmCopy = "$dir\asm_edge_ops-cs_5_0-$mode.asm"
+    Copy-Item -LiteralPath "$PSScriptRoot\asm_edge_ops.asm" -Destination $asmCopy -Force
+    $asmTemplate = if ($mode -eq "full") { $asmTemplateFull } else { $asmTemplateStripped }
+    & $Decompiler -a --copy-reflection $asmTemplate $asmCopy
+    if ($LASTEXITCODE -ne 0) { throw "Failed to assemble $asmCopy" }
+    Move-Item -LiteralPath $asmBin -Destination $asmFile -Force
+    & $Decompiler -D -V $asmFile
+    if ($LASTEXITCODE -ne 0) { throw "Failed to round-trip $asmFile" }
+    $path = [IO.Path]::ChangeExtension($asmFile, "hlsl")
+    & $Fxc /nologo /T cs_5_0 /O3 /Fc "$asmFile.new.asm" /Fo "$asmFile.new.cso" $path
+    if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
+    $warpPairs.Add("$asmFile`t$asmFile.new.cso")
+}
+
 if (Test-Path -LiteralPath $WarpVerify) {
     $pairsFile = "$dir\warp_pairs.tsv"
     $warpPairs | Set-Content -LiteralPath $pairsFile -Encoding ascii

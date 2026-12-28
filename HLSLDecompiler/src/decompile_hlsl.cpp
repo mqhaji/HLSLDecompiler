@@ -7589,7 +7589,7 @@ public:
 					appendOutput(("  if (_write" + to_string(splitStore) + ") {\n").c_str());
 					splitStore = 0;
 				}
-				if (!mInSubroutine && !mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && (instr->eOpcode == OPCODE_RET || (!isHull && instr->eOpcode == OPCODE_RETC)))
+				if (!mInSubroutine && !mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && instr->eOpcode == OPCODE_RET)
 				{
 					appendOutput(mOutputAssignments.c_str());
 					if (isHull && !mInHullPatchFunc && instr->eOpcode == OPCODE_RET)
@@ -10108,6 +10108,10 @@ public:
 						else if (isHull && mInHullPatchFunc)
 						{
 							appendOutput((mHullPhaseInstanced ? "  if (" + test + ") continue;\n" : "  if (" + test + ") break;\n").c_str());
+						}
+						else if (!mInSubroutine && !mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER)
+						{
+							appendOutput(("  if (" + test + ") {\n" + mOutputAssignments + "    return;\n  }\n").c_str());
 						}
 						else
 						{

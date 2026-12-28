@@ -743,6 +743,15 @@ static vector<DWORD> assembleOp(string s, bool special)
 		return assemble_cbvox_operand(s, v, tOp, special, num);
 	}
 
+	if (s.compare(0, 5, "label") == 0 && s.size() > 5 && isdigit(static_cast<unsigned char>(s[5]))) {
+		tOp->file = 0x0A; // OPERAND_TYPE_LABEL
+		tOp->comps_enum = 0;
+		tOp->num_indices = 1;
+		v.push_back(op);
+		v.push_back(atoi(s.c_str() + 5));
+		return v;
+	}
+
 	if (s[0] == 'l')
 		return assemble_literal_operand(s, v, tOp);
 
@@ -948,8 +957,9 @@ static unordered_map<string, vector<int>> insMap = {
 	{ "break",                     { 0, 0x02    } },
 	{ "breakc_nz",                 { 1, 0x03, 0 } },
 	{ "breakc_z",                  { 1, 0x03, 0 } },
-	// TODO: call                     , 0x04
-	// TODO: callc                    , 0x05
+	{ "call",                      { 1, 0x04, 0 } },
+	{ "callc_nz",                  { 2, 0x05, 0 } },
+	{ "callc_z",                   { 2, 0x05, 0 } },
 	{ "case",                      { 1, 0x06    } },
 	{ "continue",                  { 0, 0x07    } },
 	{ "continuec_nz",              { 1, 0x08, 0 } },
@@ -991,7 +1001,7 @@ static unordered_map<string, vector<int>> insMap = {
 	{ "ishl",                      { 3, 0x29    } },
 	{ "ishr",                      { 3, 0x2a    } },
 	{ "itof",                      { 2, 0x2b    } },
-	// TODO: label                    , 0x2c
+	{ "label",                     { 1, 0x2c, 0 } },
 	{ "ld",                        { 3, 0x2d    } }, // See also load table
 	{ "ldms",                      { 4, 0x2e    } }, // See also load table
 	{ "log",                       { 2, 0x2f    } },
@@ -1038,6 +1048,7 @@ static unordered_map<string, vector<int>> insMap = {
 	{ "ult",                       { 3, 0x4f    } },
 	{ "uge",                       { 3, 0x50    } },
 	{ "umul",                      { 4, 0x51, 2 } },
+	{ "umad",                      { 4, 0x52    } },
 	{ "umax",                      { 3, 0x53    } },
 	{ "umin",                      { 3, 0x54    } },
 	{ "ushr",                      { 3, 0x55    } },
@@ -1087,8 +1098,8 @@ static unordered_map<string, vector<int>> insMap = {
 	{ "rcp",                       { 2, 0x81    } },
 	{ "f32tof16",                  { 2, 0x82    } },
 	{ "f16tof32",                  { 2, 0x83    } },
-	{ "uaddc",                     { 4, 0x84    } }, // Partially verified - assembled & disassembled OK, but did not check against compiled shader -DSS
-	{ "usubb",                     { 4, 0x85    } }, // Partially verified - assembled & disassembled OK, but did not check against compiled shader -DSS
+	{ "uaddc",                     { 4, 0x84, 2 } }, // Partially verified - assembled & disassembled OK, but did not check against compiled shader -DSS
+	{ "usubb",                     { 4, 0x85, 2 } }, // Partially verified - assembled & disassembled OK, but did not check against compiled shader -DSS
 	{ "countbits",                 { 2, 0x86    } },
 	{ "firstbit_hi",               { 2, 0x87    } },
 	{ "firstbit_lo",               { 2, 0x88    } },

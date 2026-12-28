@@ -1222,4 +1222,21 @@ DepthGeOut eq_ps_depth_ge(float4 pos : SV_Position, float2 uv : TEXCOORD0)
     o.depth = saturate(uv.x * 0.5 + 0.25);
     return o;
 }
+
+#elif defined(EQ_ASM_EDGE_OPS_TEMPLATE)
+cbuffer AsmEdgeParams : register(b0)
+{
+    uint4 ae0;
+    uint4 ae1;
+    uint4 ae2;
+    double2 aeD0;
+    double2 aeD1;
+};
+RWStructuredBuffer<uint4> aeOut : register(u0);
+
+[numthreads(1, 1, 1)]
+void eq_asm_edge_ops_template(uint3 tid : SV_DispatchThreadID)
+{
+    aeOut[0] = ae0 ^ ae1 ^ ae2 ^ uint4(tid.x, (uint)aeD0.x, (uint)aeD1.x, 0u);
+}
 #endif
