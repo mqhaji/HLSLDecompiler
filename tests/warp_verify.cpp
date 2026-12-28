@@ -254,6 +254,7 @@ struct BindingInfo {
   bool isAtomicUav = false;
   bool isRov = false;
   bool structIsFloat = false;
+  bool bufferAsUintHint = false;
   uint32_t uavTypedComponents = 4;
   std::vector<std::pair<uint32_t, D3D_SHADER_VARIABLE_TYPE>> cbScalarTypes; // (byteOffset, type)
   std::set<std::pair<uint32_t, uint32_t>> intCbLanes; // (vecIndex, comp 0..3)
@@ -424,6 +425,7 @@ static void ParseDisassembly(const std::vector<uint8_t>& bc, ShaderMeta& meta) {
     std::lock_guard<std::mutex> lk(gCompilerMtx);
     if (FAILED(D3DDisassemble(bc.data(), bc.size(), 0, nullptr, &asmBlob)) || !asmBlob) return;
   }
+  std::map<int, int> tempFromBufSrv; // temp reg -> tN slot from ld_indexable(buffer)
   const std::string text(static_cast<const char*>(asmBlob->GetBufferPointer()), asmBlob->GetBufferSize());
   std::istringstream iss(text);
   std::string line;
@@ -711,6 +713,33 @@ static void ParseDisassembly(const std::vector<uint8_t>& bc, ShaderMeta& meta) {
     } else {
       ParseCbRefs(t, false, meta);
     }
+    // Track Buffer<float> loads whose destination temp feeds an integer/loop comparison (e.g. light-list offset/count).
+    if ((StartsWith(op, "ld_indexable") && t.find("(buffer)") != std::string::npos) || op == "ld") {
+      size_t rp = t.find(") r");
+      if (rp != std::string::npos) rp += 1;
+      else rp = t.find(" r");
+      size_t tp = t.find(", t");
+      if (rp != std::string::npos && tp != std::string::npos) {
+        size_t qr = rp + 2; int rreg = ParseIntAfter(t, qr);
+        size_t qt = tp + 3; int treg = ParseIntAfter(t, qt);
+        if (rreg >= 0 && treg >= 0) tempFromBufSrv[rreg] = treg;
+      }
+    } else if (op == "ult" || op == "ilt" || op == "uge" || op == "ige") {
+      size_t cp = t.find(',');
+      while (cp != std::string::npos) {
+        size_t rp = t.find(" r", cp);
+        if (rp == std::string::npos) break;
+        size_t qr = rp + 2; int rreg = ParseIntAfter(t, qr);
+        auto it = tempFromBufSrv.find(rreg);
+        if (it != tempFromBufSrv.end()) {
+          for (auto& kv : meta.bindings) {
+            if (kv.first.kind == BindingKind::SRV && kv.first.bindPoint == static_cast<uint32_t>(it->second))
+              kv.second.bufferAsUintHint = true;
+          }
+        }
+        cp = t.find(',', rp);
+      }
+    }
   }
 }
 
@@ -875,6 +904,7 @@ static void MergeBindings(ShaderMeta& dst, const ShaderMeta& src) {
       a.isAtomicUav = a.isAtomicUav || b.isAtomicUav;
       a.isRov = a.isRov || b.isRov;
       a.structIsFloat = a.structIsFloat || b.structIsFloat;
+      a.bufferAsUintHint = a.bufferAsUintHint || b.bufferAsUintHint;
       for (const auto& st : b.cbScalarTypes) a.cbScalarTypes.push_back(st);
       if (a.shape == SrvUavShape::Unknown) a.shape = b.shape;
     }
@@ -1908,7 +1938,16 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
     }
     if (bi.shape == SrvUavShape::Buffer) {
       std::vector<uint8_t> data;
-      FillTexelData(data, fmt, 64, seed);
+      if (bi.bufferAsUintHint && fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+        data.resize(64 * 16);
+        uint64_t s = seed;
+        for (size_t off = 0; off + 4 <= data.size(); off += 4) {
+          uint32_t v = uint32_t(SplitMix64(s) % 4u);
+          std::memcpy(data.data() + off, &v, 4);
+        }
+      } else {
+        FillTexelData(data, fmt, 64, seed);
+      }
       auto buf = ctx.CreateUploadFilled(data.data(), data.size());
       keepAlive.push_back(buf);
       D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
@@ -2371,7 +2410,7 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
           ctx.cmd->SetComputeRootDescriptorTable(u.first, gh);
         }
         const uint32_t dx = (meta.tgX >= 32) ? 1u : 2u;
-        const uint32_t dy = (meta.tgY >= 32) ? 1u : 2u;
+        const uint32_t dy = (meta.tgY >= 32 || meta.tgY == 1) ? 1u : 2u;
         ctx.cmd->Dispatch(dx, dy, 1);
       } else {
         ctx.cmd->SetGraphicsRootSignature(rs.Get());

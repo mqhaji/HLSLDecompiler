@@ -55,7 +55,9 @@ $cases = @(
     @("ps_5_1", "eq_sm51_unbounded"),
     @("ps_5_1", "eq_sm51_rov"),
     @("cs_5_1", "eq_sm51_minprec"),
-    @("ps_5_0", "eq_sm51_tiled")
+    @("ps_5_0", "eq_sm51_tiled"),
+    @("ps_5_0", "eq_discard_live_cmp"),
+    @("cs_5_0", "eq_word_to_float_index")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {

@@ -523,4 +523,43 @@ float4 eq_sm51_tiled(float2 uv : TEXCOORD0, int2 off : TEXCOORD1) : SV_Target0
     uint f = tstr.Load(0, s).val; t &= s;
     return CheckAccessFullyMapped(t) ? (acc + (float)(e + f)) : 0;
 }
+
+#elif defined(EQ_DISCARD_LIVE_CMP)
+cbuffer DiscardParams : register(b0)
+{
+    float4 thresh;
+};
+
+float4 eq_discard_live_cmp(float4 pos : SV_Position, float4 uv : TEXCOORD0) : SV_Target0
+{
+    bool c = (uv.x > thresh.x);
+    float mask = c ? 1.0 : 0.0;
+    clip(uv.y - thresh.y);
+    float outR = c ? (uv.z + 0.25) : (uv.w - 0.5);
+    float outG = c ? 2.0 : 0.5;
+    return float4(outR, outG, mask, uv.x);
+}
+
+#elif defined(EQ_WORD_TO_FLOAT_INDEX)
+cbuffer WordIdxParams : register(b0)
+{
+    float4 table[8];
+    uint4 idxMask;
+};
+RWStructuredBuffer<float4> idxOut : register(u0);
+
+[numthreads(8, 1, 1)]
+void eq_word_to_float_index(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = (tid.x ^ idxMask.x) & 7u;
+    float carried = asfloat(idx);
+    uint recovered = asuint(carried);
+    float4 v = table[recovered] + (float)idx;
+    if (tid.x > 0u)
+    {
+        float carried2 = asfloat((idx + 3u) & 7u);
+        v += table[asuint(carried2)];
+    }
+    idxOut[tid.x] = v;
+}
 #endif

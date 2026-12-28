@@ -4601,9 +4601,9 @@ public:
 				if (b.start + 1 < n) succ[i].push_back(b.start + 1);
 				if (next < n) succ[i].push_back(next);
 			}
-			else if (op == OPCODE_RET || op == OPCODE_DISCARD)
+			else if (op == OPCODE_RET)
 			{
-				// Terminal (for OPCODE_DISCARD in PS, no fallthrough needed for liveness safety; keep RETC falling through).
+				// Unconditional terminal. OPCODE_DISCARD is conditional (discard_z/discard_nz) and falls through.
 			}
 			else
 			{
