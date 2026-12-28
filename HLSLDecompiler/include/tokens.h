@@ -336,6 +336,24 @@ enum OPCODE_TYPE
     // This marks the end of D3D11.1 opcodes
     OPCODE_RESERVED_11_1,
 
+    // D3D11.2 tiled resource status feedback opcodes
+    OPCODE_GATHER4_S,
+    OPCODE_GATHER4_C_S,
+    OPCODE_GATHER4_PO_S,
+    OPCODE_GATHER4_PO_C_S,
+    OPCODE_LD_S,
+    OPCODE_LD_MS_S,
+    OPCODE_LD_UAV_TYPED_S,
+    OPCODE_LD_RAW_S,
+    OPCODE_LD_STRUCTURED_S,
+    OPCODE_SAMPLE_L_S,
+    OPCODE_SAMPLE_C_LZ_S,
+    OPCODE_SAMPLE_CL_S,
+    OPCODE_SAMPLE_B_CL_S,
+    OPCODE_SAMPLE_D_CL_S,
+    OPCODE_SAMPLE_C_CL_S,
+    OPCODE_CHECK_ACCESS_FULLY_MAPPED,
+
     NUM_OPCODES,
     OPCODE_INVAILD = NUM_OPCODES,
 };
@@ -420,6 +438,8 @@ enum OPERAND_TYPE
     OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL = 38, // Output Depth, forced to be greater than or equal than current depth
     OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL    = 39, // Output Depth, forced to be less than or equal to current depth
     OPERAND_TYPE_CYCLE_COUNTER = 40, // Cycle counter
+    OPERAND_TYPE_OUTPUT_STENCIL_REF = 41, // PS output stencil reference value (D3D11.3)
+    OPERAND_TYPE_INNER_COVERAGE = 42, // PS conservative rasterization inner coverage (D3D11.3)
 };
 
 static OPERAND_TYPE DecodeOperandType(uint32_t ui32Token)

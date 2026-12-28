@@ -34,7 +34,13 @@ $cases = @(
     @("cs_5_1", "minPrecisionAbs"),
     @("cs_5_0", "wordcopy"),
     @("ps_5_0", "cleanBranch"),
-    @("cs_5_0", "cleanThreadId")
+    @("cs_5_0", "cleanThreadId"),
+    @("cs_5_0", "msadTest"),
+    @("cs_5_0", "doubleTest"),
+    @("ps_5_0", "tiledStatusTest"),
+    @("gs_5_0", "multiStreamGS"),
+    @("ps_5_1", "rovTest"),
+    @("ps_5_1", "unboundedTable")
 )
 foreach ($case in $cases) {
     $profile, $entry = $case
@@ -46,13 +52,20 @@ foreach ($case in $cases) {
         if ($entry -eq "combinedSampler") { $flags += "/Gec", "/DLEGACY_SAMPLER=1" }
         if ($entry -eq "cs") { $flags += "/DCOMPUTE=1" }
         if ($profile.EndsWith("_5_1")) { $flags += "/DMODEL51=1" }
+        if ($entry -eq "doubleTest") { $flags += "/DDOUBLE_TEST=1" }
+        if ($entry -eq "tiledStatusTest") { $flags += "/DTILED_STATUS_TEST=1" }
+        if ($entry -eq "multiStreamGS") { $flags += "/DMULTISTREAM_GS=1" }
+        if ($entry -eq "rovTest") { $flags += "/DROV_TEST=1" }
+        if ($entry -eq "unboundedTable") { $flags += "/DUNBOUNDED_TABLE=1", "/enable_unbounded_descriptor_tables" }
         & $Fxc /nologo /T $profile /E $entry @flags /Fc "$file.asm" /Fo $file "$PSScriptRoot\$source"
         if ($LASTEXITCODE -ne 0) { throw "Failed to compile $file" }
         & $Decompiler -D -V $file
         if ($LASTEXITCODE -ne 0) { throw "Failed to round-trip $file" }
 
         $path = [IO.Path]::ChangeExtension($file, "hlsl")
-        & $Fxc /nologo /T $profile /O3 /Fc "$file.new.asm" /Fo "$file.new.cso" $path
+        $optFlags = @()
+        if ($entry -eq "unboundedTable") { $optFlags += "/enable_unbounded_descriptor_tables" }
+        & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
         $signature = Get-ShaderSignature "$file.asm"
         if (!$signature -and !$profile.StartsWith("cs_")) { throw "No signature in $file.asm" }
@@ -103,6 +116,24 @@ foreach ($case in $cases) {
             if ($hlsl -match 'in_vThreadID|float3\s+vThreadID\s*=\s*asfloatbits') { throw "Wrapped SV_DispatchThreadID in asfloatbits in $file" }
             if ($hlsl -match '\buint4\s+r') { throw "Over-promoted block-local integer index temp to uint4 in $file" }
             if ($hlsl -match 'float3\(0\.03125,0\.03125,0\.03125\)') { throw "Failed to collapse scalar broadcast literal in $file" }
+        }
+        if ($entry -eq "msadTest" -and $hlsl -notmatch 'msad4\(') {
+            throw "Did not emit msad4 in $file"
+        }
+        if ($entry -eq "doubleTest" -and $hlsl -notmatch 'asdouble\(') {
+            throw "Did not emit double ops in $file"
+        }
+        if ($entry -eq "tiledStatusTest" -and $hlsl -notmatch 'CheckAccessFullyMapped\(') {
+            throw "Did not emit CheckAccessFullyMapped in $file"
+        }
+        if ($entry -eq "multiStreamGS" -and ($hlsl -notmatch 'm0\.Append\(' -or $hlsl -notmatch 'm1\.Append\(')) {
+            throw "Lost multi-stream GS output in $file"
+        }
+        if ($entry -eq "rovTest" -and ($hlsl -notmatch 'RasterizerOrderedTexture2D' -or $hlsl -notmatch 'SV_InnerCoverage' -or $hlsl -notmatch 'SV_StencilRef')) {
+            throw "Lost ROV or conservative rasterization semantics in $file"
+        }
+        if ($entry -eq "unboundedTable" -and ($hlsl -notmatch '\[\] : register\(t0, space2\)' -or $hlsl -notmatch 'NonUniformResourceIndex')) {
+            throw "Lost unbounded descriptor array binding in $file"
         }
     }
 }

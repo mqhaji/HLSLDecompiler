@@ -59,7 +59,7 @@ struct Instruction
     uint32_t ui32SyncFlags;
     uint32_t ui32NumOperands;
 	uint32_t ui32FirstSrc;
-    Operand asOperands[6];
+    Operand asOperands[8];
     uint32_t bSaturate;
     uint32_t ui32FuncIndexWithinInterface;
 	RESINFO_RETURN_TYPE eResInfoReturnType;

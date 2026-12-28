@@ -1,4 +1,44 @@
-#ifdef MODEL51
+#if defined(MULTISTREAM_GS)
+struct MSVSOut { float4 pos : SV_Position; uint id : TEXCOORD0; };
+struct MSStream0 { float4 pos : SV_Position; };
+struct MSStream1 { float val : TEXCOORD0; };
+[maxvertexcount(4)]
+void multiStreamGS(point MSVSOut input[1], inout PointStream<MSStream0> s0, inout PointStream<MSStream1> s1)
+{
+    MSStream0 v0; v0.pos = input[0].pos;
+    s0.Append(v0);
+    s0.RestartStrip();
+    MSStream1 v1; v1.val = (float)input[0].id;
+    s1.Append(v1);
+    s1.RestartStrip();
+}
+#elif defined(ROV_TEST)
+RasterizerOrderedTexture2D<float4> roTex : register(u0);
+RasterizerOrderedBuffer<uint> roBuf : register(u1);
+RasterizerOrderedByteAddressBuffer roRaw : register(u2);
+struct RovElem { uint x; };
+RasterizerOrderedStructuredBuffer<RovElem> roStruct : register(u3);
+void rovTest(float4 pos : SV_Position, uint inner : SV_InnerCoverage, out float4 o : SV_Target0, out uint sref : SV_StencilRef)
+{
+    int2 p = (int2)pos.xy;
+    float4 v = roTex[p];
+    roTex[p] = v + 1.0;
+    roBuf[0] = inner;
+    roRaw.Store(0, inner);
+    roStruct[0].x = inner;
+    o = v;
+    sref = inner;
+}
+#elif defined(UNBOUNDED_TABLE)
+struct UnbParam { float4 color; };
+Texture2D<float4> unbTex[] : register(t0, space2);
+SamplerState unbSamp[] : register(s0, space2);
+ConstantBuffer<UnbParam> unbCbs[] : register(b0, space2);
+float4 unboundedTable(float2 uv : TEXCOORD0, uint idx : TEXCOORD1) : SV_Target0
+{
+    return unbTex[NonUniformResourceIndex(idx)].Sample(unbSamp[NonUniformResourceIndex(idx)], uv) * unbCbs[NonUniformResourceIndex(idx)].color;
+}
+#elif defined(MODEL51)
 struct Params
 {
     float4 tint;
@@ -168,4 +208,83 @@ void cleanThreadId(uint3 tid : SV_DispatchThreadID)
     }
     lutOut[tid] = float4(val, 1.0);
 }
+
+cbuffer MsadParams : register(b3)
+{
+    uint msadRef;
+    uint2 msadSrc;
+    uint4 msadAcc;
+};
+RWStructuredBuffer<uint4> msadOut : register(u2);
+
+[numthreads(1, 1, 1)]
+void msadTest(uint3 tid : SV_DispatchThreadID)
+{
+    msadOut[tid.x] = msad4(msadRef, msadSrc, msadAcc);
+}
+
+#if defined(DOUBLE_TEST)
+cbuffer DoubleParams : register(b4)
+{
+    double dblA;
+    double dblB;
+    double2 dblC;
+    uint2 dblBits;
+    int dblInt;
+    uint dblUint;
+};
+RWStructuredBuffer<double2> dblOut : register(u3);
+RWStructuredBuffer<uint4> dblIntOut : register(u4);
+
+[numthreads(1, 1, 1)]
+void doubleTest()
+{
+    double x = dblA + dblB;
+    double y = x * dblA;
+    double z = fma(x, dblB, y);
+    double w = x / dblB;
+    double r = rcp(dblA);
+    double mn = min(x, y);
+    double mx = max(x, y);
+    double dfromf = (double)asfloat(dblUint);
+    double dfromi = (double)dblInt;
+    double dfromu = (double)dblUint;
+    double dfromb = asdouble(dblBits.x, dblBits.y);
+    double sel = (x < y) ? z : ((x >= w) ? mn : ((x == mx) ? r : ((x != dfromb) ? dfromf : (dfromi + dfromu))));
+    dblOut[0] = double2(sel, dfromb);
+    dblIntOut[0] = uint4((uint)(int)sel, (uint)w, (uint)asfloat((float)sel), asuint((float)r));
+}
+#endif
+
+#if defined(TILED_STATUS_TEST)
+Texture2D<float4> tiledTex : register(t3);
+Texture2DMS<float4, 4> tiledMs : register(t4);
+ByteAddressBuffer tiledRaw : register(t5);
+struct TiledEntry { uint val; };
+StructuredBuffer<TiledEntry> tiledStruct : register(t6);
+RWTexture2D<float4> tiledRwt : register(u5);
+SamplerState tiledSamp : register(s2);
+SamplerComparisonState tiledCmpSamp : register(s3);
+
+float4 tiledStatusTest(float2 uv : TEXCOORD0, int2 off : TEXCOORD1) : SV_Target0
+{
+    uint s, t;
+    float4 acc = tiledTex.Sample(tiledSamp, uv, int2(0, 0), 0.5, s); t = s;
+    acc += tiledTex.SampleBias(tiledSamp, uv, 1.0, int2(0, 0), 0.5, s); t &= s;
+    acc += tiledTex.SampleGrad(tiledSamp, uv, float2(1, 0), float2(0, 1), int2(0, 0), 0.5, s); t &= s;
+    acc += tiledTex.SampleLevel(tiledSamp, uv, 0.0, int2(0, 0), s); t &= s;
+    acc += tiledTex.SampleCmp(tiledCmpSamp, uv, 0.5, int2(0, 0), 0.5, s); t &= s;
+    acc += tiledTex.SampleCmpLevelZero(tiledCmpSamp, uv, 0.5, int2(0, 0), s); t &= s;
+    acc += tiledTex.GatherRed(tiledSamp, uv, int2(0, 0), s); t &= s;
+    acc += tiledTex.GatherCmpRed(tiledCmpSamp, uv, 0.5, int2(0, 0), s); t &= s;
+    acc += tiledTex.GatherRed(tiledSamp, uv, off, s); t &= s;
+    acc += tiledTex.GatherCmpRed(tiledCmpSamp, uv, 0.5, off, s); t &= s;
+    acc += tiledTex.Load(int3(0, 0, 0), int2(0, 0), s); t &= s;
+    acc += tiledMs.Load(int2(0, 0), 0, int2(0, 0), s); t &= s;
+    acc += tiledRwt.Load(int2(0, 0), s); t &= s;
+    uint e = tiledRaw.Load(0, s); t &= s;
+    uint f = tiledStruct.Load(0, s).val; t &= s;
+    return CheckAccessFullyMapped(t) ? (acc + (float)(e + f)) : 0;
+}
+#endif
 #endif

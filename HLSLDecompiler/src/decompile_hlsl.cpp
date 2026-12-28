@@ -95,7 +95,7 @@ enum DataType
 	DT_bool3x4, DT_bool3x3, DT_bool3x2, DT_bool3x1,
 	DT_bool2x4, DT_bool2x3, DT_bool2x2, DT_bool2x1,
 	DT_bool1x4, DT_bool1x3, DT_bool1x2, DT_bool1x1,
-	// FIXME: Add support for double, doubleN, doubleNxM (shader model 5+)
+	DT_double, DT_double1, DT_double2, DT_double3, DT_double4,
 	// FUTURE: Minimum precision types (Win8+)
 	DT_Unknown
 };
@@ -111,6 +111,7 @@ struct BufferEntry
 	bool integer = false;
 	bool signedInteger = false;
 	bool boolean = false;
+	bool isDouble = false;
 	// Outer to inner array strides, in constant registers.
 	vector<int> strides;
 };
@@ -383,6 +384,7 @@ public:
 		DT(bool3x4); DT(bool3x3); DT(bool3x2); DT(bool3x1);
 		DT(bool2x4); DT(bool2x3); DT(bool2x2); DT(bool2x1);
 		DT(bool1x4); DT(bool1x3); DT(bool1x2); DT(bool1x1);
+		DT(double); DT(double1); DT(double2); DT(double3); DT(double4);
 #undef DT
 		logDecompileError("Unknown data type: " + string(name));
 		return DT_Unknown;
@@ -544,6 +546,8 @@ public:
 
 
 	string mOutputAssignments;
+	map<uint32_t, string> mStreamOutputAssignments;
+	bool mMultiStreamGS = false;
 	bool mIntegerICB = false;
 	bool multiThreadGroup = false;
 
@@ -575,8 +579,12 @@ public:
 	void WriteGeometrySignature(Shader *shader)
 	{
 		const ShaderInfo &info = *shader->sInfo;
-		string primitive, stream, args, attributes, locals;
+		string primitive, args, attributes, locals;
 		int vertices = 0;
+		map<uint32_t, string> streamTopologies;
+		uint32_t currentStream = 0;
+		mStreamOutputAssignments.clear();
+		mMultiStreamGS = false;
 		for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
 		{
 			if (decl.eOpcode == OPCODE_DCL_GS_INPUT_PRIMITIVE)
@@ -590,14 +598,18 @@ public:
 					case PRIMITIVE_TRIANGLE_ADJ: primitive = "triangleadj"; vertices = 6; break;
 				}
 			}
+			if (decl.eOpcode == OPCODE_DCL_STREAM)
+				currentStream = decl.asOperands[0].ui32RegisterNumber;
 			if (decl.eOpcode == OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY)
 			{
+				string topo;
 				switch (decl.value.eOutputPrimitiveTopology)
 				{
-					case PRIMITIVE_TOPOLOGY_POINTLIST: stream = "PointStream"; break;
-					case PRIMITIVE_TOPOLOGY_LINESTRIP: stream = "LineStream"; break;
-					case PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: stream = "TriangleStream"; break;
+					case PRIMITIVE_TOPOLOGY_POINTLIST: topo = "PointStream"; break;
+					case PRIMITIVE_TOPOLOGY_LINESTRIP: topo = "LineStream"; break;
+					case PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: topo = "TriangleStream"; break;
 				}
+				if (!topo.empty()) streamTopologies[currentStream] = topo;
 			}
 			if (decl.eOpcode == OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT)
 				attributes += "[maxvertexcount(" + to_string(decl.value.ui32MaxOutputVertexCount) + ")]\n";
@@ -615,27 +627,25 @@ public:
 				}
 			}
 		}
-		if (!vertices || stream.empty() || !info.ui32NumOutputSignatures)
+		if (!vertices || streamTopologies.empty() || !info.ui32NumOutputSignatures)
 			throw runtime_error("Unsupported geometry shader topology");
 
 		string declarations, vertexInputs;
 		uint32_t slots = 0;
-		set<uint32_t> outputs;
-		for (int output = 0; output <= 1; ++output)
+		if (info.ui32NumInputSignatures)
 		{
-			uint32_t count = output ? info.ui32NumOutputSignatures : info.ui32NumInputSignatures;
-			const auto *sig = output ? info.psOutputSignatures : info.psInputSignatures;
-			if (!count) continue;
+			const uint32_t count = info.ui32NumInputSignatures;
+			const auto *sig = info.psInputSignatures;
 			const auto separate = SeparateFields(sig, count);
-			declarations += output ? "\nstruct GSOutput {\n" : "\nstruct GSInput {\n";
+			declarations += "\nstruct GSInput {\n";
 			for (uint32_t i = 0; i < count; ++i)
 			{
 				const auto &param = sig[i];
 				// The primitive ID has its own declaration and no per-vertex register.
-				if (!output && param.ui32Register == UINT32_MAX && param.eSystemValueType == NAME_PRIMITIVE_ID)
+				if (param.ui32Register == UINT32_MAX && param.eSystemValueType == NAME_PRIMITIVE_ID)
 					continue;
-				if (param.ui32Stream || param.ui32Register >= 32)
-					throw runtime_error("Unsupported geometry shader stream or register");
+				if (param.ui32Register >= 32)
+					throw runtime_error("Unsupported geometry shader register");
 				string mask;
 				for (int lane = 0; lane < 4; ++lane)
 					if (param.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
@@ -644,22 +654,56 @@ public:
 				string slot = to_string(param.ui32Register);
 				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (separate.count(i) ? "[1] : " : " : ") + param.SemanticName + to_string(param.ui32SemanticIndex) + ";\n";
 				if (separate.count(i)) field += "[0]";
-				if (output)
-				{
-					if (outputs.insert(param.ui32Register).second) locals += "  float4 o" + slot + " = 0;\n";
-					string value = "o" + slot + "." + mask;
-					if (type != "float") value = "as" + type + "(" + value + ")";
-					mOutputAssignments += "  vertex." + field + " = " + value + ";\n";
-				}
-				else
-				{
-					slots = max(slots, param.ui32Register + 1);
-					string value = "vertices[i]." + field;
-					if (type != "float") value = "asfloatbits(" + value + ")";
-					vertexInputs += "    v[i][" + slot + "]." + mask + " = " + value + ";\n";
-				}
+				slots = max(slots, param.ui32Register + 1);
+				string value = "vertices[i]." + field;
+				if (type != "float") value = "asfloatbits(" + value + ")";
+				vertexInputs += "    v[i][" + slot + "]." + mask + " = " + value + ";\n";
 			}
 			declarations += "};\n";
+		}
+
+		map<uint32_t, vector<InOutSignature>> byStream;
+		for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
+			byStream[info.psOutputSignatures[i].ui32Stream].push_back(info.psOutputSignatures[i]);
+		mMultiStreamGS = byStream.size() > 1 || (byStream.size() == 1 && byStream.begin()->first != 0);
+
+		set<uint32_t> declaredOutputs;
+		string streamParams, vertexLocals;
+		for (const auto &entry : byStream)
+		{
+			const uint32_t s = entry.first;
+			const auto &list = entry.second;
+			const string structName = mMultiStreamGS ? ("GSOutput" + to_string(s)) : "GSOutput";
+			const string varName = mMultiStreamGS ? ("vertex" + to_string(s)) : "vertex";
+			const string streamName = "m" + to_string(s);
+			const string topo = streamTopologies.count(s) ? streamTopologies.at(s) : streamTopologies.begin()->second;
+			const auto separate = SeparateFields(list.data(), static_cast<uint32_t>(list.size()));
+			declarations += "\nstruct " + structName + " {\n";
+			string assignments;
+			for (uint32_t i = 0; i < list.size(); ++i)
+			{
+				const auto &param = list[i];
+				if (param.ui32Register >= 32)
+					throw runtime_error("Unsupported geometry shader register");
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (param.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = param.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : param.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "value" + to_string(i);
+				string slot = to_string(param.ui32Register);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (separate.count(i) ? "[1] : " : " : ") + param.SemanticName + to_string(param.ui32SemanticIndex) + ";\n";
+				if (separate.count(i)) field += "[0]";
+				if (declaredOutputs.insert(param.ui32Register).second) locals += "  float4 o" + slot + " = 0;\n";
+				string value = "o" + slot + "." + mask;
+				if (type != "float") value = "as" + type + "(" + value + ")";
+				assignments += "  " + varName + "." + field + " = " + value + ";\n";
+			}
+			declarations += "};\n";
+			mStreamOutputAssignments[s] = assignments;
+			if (s == 0) mOutputAssignments = assignments;
+			if (!streamParams.empty()) streamParams += ",\n";
+			streamParams += "  inout " + topo + "<" + structName + "> " + streamName;
+			vertexLocals += "  " + structName + " " + varName + ";\n";
 		}
 		if (slots)
 		{
@@ -668,7 +712,7 @@ public:
 			locals += "  float4 v[" + count + "][" + to_string(slots) + "];\n";
 			locals += "  [unroll] for (int i = 0; i < " + count + "; ++i) {\n" + vertexInputs + "  }\n";
 		}
-		string signature = declarations + "\n" + attributes + "void main(\n" + args + "  inout " + stream + "<GSOutput> m0)\n{\n  GSOutput vertex;\n" + locals;
+		string signature = declarations + "\n" + attributes + "void main(\n" + args + streamParams + ")\n{\n" + vertexLocals + locals;
 		mOutput.insert(mOutput.end(), signature.begin(), signature.end());
 	}
 
@@ -704,9 +748,10 @@ public:
 				case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP: reg = "vThreadIDInGroup"; semantic = "SV_GroupThreadID"; break;
 				case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED: reg = "vThreadIDInGroupFlattened"; semantic = "SV_GroupIndex"; width.clear(); break;
 				case OPERAND_TYPE_INPUT_COVERAGE_MASK: reg = "vCoverage"; semantic = "SV_Coverage"; width.clear(); break;
+				case OPERAND_TYPE_INNER_COVERAGE: reg = "vInnerCoverage"; semantic = "SV_InnerCoverage"; width.clear(); break;
 				default: continue;
 			}
-			string &inputs = semantic == "SV_Coverage" ? generatedInputs : args;
+			string &inputs = (semantic == "SV_Coverage" || semantic == "SV_InnerCoverage") ? generatedInputs : args;
 			inputs += "  uint" + width + " " + reg + " : " + semantic + ",\n";
 			nativeUintInputs.insert(reg);
 			mRuntimeInput = reg + (width.empty() ? "" : ".x");
@@ -806,19 +851,27 @@ public:
 				if (alias)
 				{
 					name = (output ? "out_" : "in_") + reg + "_" + mask;
-					if (declared.insert(reg).second)
-						locals += "  float4 " + reg + " = 0;\n";
-					string lanes = reg + "." + mask;
-					string field = array ? name + "[0]" : name;
-					if (output)
+					if (output && reg == "oStencilRef")
 					{
-						string value = type == "float" ? lanes : "as" + type + "(" + lanes + ")";
-						mOutputAssignments += "  " + field + " = " + value + ";\n";
+						locals += "  float " + reg + " = 0;\n";
+						mOutputAssignments += "  " + name + " = asuint(" + reg + ");\n";
 					}
 					else
 					{
-						string value = type == "float" ? field : face ? "asfloat(" + field + " ? ~0u : 0u)" : "asfloatbits(" + field + ")";
-						locals += "  " + lanes + " = " + value + ";\n";
+						if (declared.insert(reg).second)
+							locals += "  float4 " + reg + " = 0;\n";
+						string lanes = reg + "." + mask;
+						string field = array ? name + "[0]" : name;
+						if (output)
+						{
+							string value = type == "float" ? lanes : "as" + type + "(" + lanes + ")";
+							mOutputAssignments += "  " + field + " = " + value + ";\n";
+						}
+						else
+						{
+							string value = type == "float" ? field : face ? "asfloat(" + field + " ? ~0u : 0u)" : "asfloatbits(" + field + ")";
+							locals += "  " + lanes + " = " + value + ";\n";
+						}
 					}
 				}
 				if (!output && !face && mRuntimeInput.empty() && param.ui32ReadWriteMask)
@@ -1476,18 +1529,22 @@ public:
 				break;
 		}
 
-		// The binding table omits globallycoherent.
+		// The binding table omits globallycoherent and rasterizer ordered views (ROV).
 		for (; !mUAVType.empty() && pos < size; NextLine(c, pos, size))
 		{
 			if (strncmp(c + pos, "dcl_uav_", 8))
 				continue;
 			string declaration(c + pos, strcspn(c + pos, "\r\n"));
 			size_t reg = declaration.find(" u");
-			if (reg != string::npos && declaration.find("_glc") != string::npos)
-			{
-				int slot = atoi(declaration.c_str() + reg + 2);
-				mUAVType[slot] = "globallycoherent " + mUAVType[slot];
-			}
+			if (reg == string::npos) reg = declaration.find(" U");
+			if (reg == string::npos) continue;
+			int slot = atoi(declaration.c_str() + reg + 2);
+			auto it = mUAVType.find(slot);
+			if (it == mUAVType.end()) continue;
+			if (declaration.find("_rov") != string::npos && it->second.compare(0, 2, "RW") == 0)
+				it->second = "RasterizerOrdered" + it->second.substr(2);
+			if (declaration.find("_glc") != string::npos && it->second.compare(0, 17, "globallycoherent ") != 0)
+				it->second = "globallycoherent " + it->second;
 		}
 	}
 
@@ -1645,6 +1702,7 @@ public:
 	static void GetBufferLayout(BufferEntry &e, const char *type)
 	{
 		e.boolean = !strncmp(type, "bool", 4);
+		e.isDouble = !strncmp(type, "double", 6);
 		e.signedInteger = !strncmp(type, "int", 3);
 		e.integer = e.signedInteger || !strncmp(type, "uint", 4) || !strcmp(type, "dword");
 		const char *x = strchr(type, 'x');
@@ -1661,6 +1719,8 @@ public:
 			char last = type[strlen(type) - 1];
 			e.components = last >= '1' && last <= '4' ? last - '0' : 1;
 		}
+		if (e.isDouble && !e.matrix)
+			e.components *= 2;
 	}
 
 	static string BufferField(const BufferEntry &e, const string &swizzle, string index)
@@ -1713,6 +1773,12 @@ public:
 			}
 		}
 
+		if (e.isDouble)
+		{
+			if (e.components <= 2)
+				return "asfloat(_d2u(" + base + ")." + swizzle + ")";
+			return "asfloat(uint4(_d2u(" + base + ".x), _d2u(" + base + ".y))." + swizzle + ")";
+		}
 		if (e.matrix && index.empty())
 		{
 			base += ".";
@@ -2997,6 +3063,72 @@ public:
 		return ", int3(" + xy + ", " + offset(instr.iWAddrOffset) + ")";
 	}
 
+	static string defaultTexOffset(const string &type)
+	{
+		int width = textureDimensions(type);
+		if (width == 1) return "0";
+		if (width == 2) return "int2(0, 0)";
+		return "int3(0, 0, 0)";
+	}
+
+	string readDoublePair(const Operand &op, const char *rawText, int pairIdx)
+	{
+		string expr;
+		if (op.eType == OPERAND_TYPE_IMMEDIATE64)
+		{
+			uint64_t bits = 0;
+			memcpy(&bits, &op.adImmediates[pairIdx], sizeof(bits));
+			char buf[64];
+			sprintf_s(buf, "asdouble(0x%08xu, 0x%08xu)", static_cast<uint32_t>(bits), static_cast<uint32_t>(bits >> 32));
+			return string(buf);
+		}
+		static const char *swiz[4] = { ".x", ".y", ".z", ".w" };
+		char lo[opcodeSize], hi[opcodeSize];
+		const char *base = rawText;
+		if (base[0] == '-' || base[0] == '|') ++base;
+		strcpy_s(lo, base);
+		strcpy_s(hi, base);
+		size_t lenLo = strlen(lo);
+		if (lenLo && lo[lenLo - 1] == '|') lo[lenLo - 1] = 0;
+		size_t lenHi = strlen(hi);
+		if (lenHi && hi[lenHi - 1] == '|') hi[lenHi - 1] = 0;
+		applySwizzle(swiz[pairIdx * 2], lo);
+		applySwizzle(swiz[pairIdx * 2 + 1], hi);
+		expr = "asdouble(asuint(" + ci(lo) + "), asuint(" + ci(hi) + "))";
+		if (op.eModifier == OPERAND_MODIFIER_ABS) expr = "abs(" + expr + ")";
+		else if (op.eModifier == OPERAND_MODIFIER_NEG) expr = "-(" + expr + ")";
+		else if (op.eModifier == OPERAND_MODIFIER_ABSNEG) expr = "-abs(" + expr + ")";
+		return expr;
+	}
+
+	static int doublePairCount(const Operand &dst)
+	{
+		return (dst.eSelMode == OPERAND_4_COMPONENT_MASK_MODE && dst.ui32CompMask == 0xFu) ? 2 : 1;
+	}
+
+	static string doubleDstMask(const Operand &dst, int pairIdx)
+	{
+		if (dst.eSelMode == OPERAND_4_COMPONENT_MASK_MODE)
+		{
+			if (dst.ui32CompMask == 0xCu || pairIdx == 1) return ".zw";
+		}
+		return ".xy";
+	}
+
+	void writeDoublePair(char *dstText, const Operand &dst, int pairIdx, const string &expr)
+	{
+		string base(dstText);
+		size_t dot = base.rfind('.');
+		if (dot != string::npos) base.resize(dot);
+		string target = base + doubleDstMask(dst, pairIdx);
+		char targetBuf[opcodeSize];
+		strcpy_s(targetBuf, target.c_str());
+		appendOutput("  {\n");
+		appendOutput(("  uint _dlo, _dhi; asuint(" + expr + ", _dlo, _dhi);\n").c_str());
+		appendOutput(("  " + string(writeTarget(targetBuf)) + " = asfloatbits(uint2(_dlo, _dhi));\n").c_str());
+		appendOutput("  }\n");
+	}
+
 	string resourceSwizzle(char *resource)
 	{
 		applySwizzle(op1, resource);
@@ -3885,7 +4017,8 @@ public:
 	void CreateRawFormat(string texType, int bufIndex, bool uav = false, int samples = 0, bool scalar = false)
 	{
 		string name = (uav ? "u" : "t") + to_string(bufIndex);
-		string type = uav ? (strstr(statement, "_glc") ? "globallycoherent RW" : "RW") : "";
+		string type = uav ? (strstr(statement, "_rov") ? "RasterizerOrdered" : "RW") : "";
+		if (uav && strstr(statement, "_glc")) type = "globallycoherent " + type;
 		type += texType;
 		if (texType != "ByteAddressBuffer")
 		{
@@ -3996,7 +4129,8 @@ public:
 			case OPCODE_ISHL: case OPCODE_ISHR: case OPCODE_USHR:
 			case OPCODE_UBFE: case OPCODE_IBFE: case OPCODE_BFI: case OPCODE_BFREV:
 			case OPCODE_COUNTBITS: case OPCODE_FIRSTBIT_HI: case OPCODE_FIRSTBIT_LO: case OPCODE_FIRSTBIT_SHI:
-			case OPCODE_ITOF: case OPCODE_UTOF:
+			case OPCODE_MSAD: case OPCODE_CHECK_ACCESS_FULLY_MAPPED:
+			case OPCODE_ITOF: case OPCODE_UTOF: case OPCODE_ITOD: case OPCODE_UTOD:
 			case OPCODE_IEQ: case OPCODE_INE: case OPCODE_ILT: case OPCODE_IGE: case OPCODE_ULT: case OPCODE_UGE:
 			case OPCODE_STORE_RAW: case OPCODE_STORE_STRUCTURED:
 			case OPCODE_ATOMIC_AND: case OPCODE_ATOMIC_OR: case OPCODE_ATOMIC_XOR:
@@ -4026,7 +4160,7 @@ public:
 			case OPCODE_DERIV_RTX: case OPCODE_DERIV_RTY:
 			case OPCODE_DERIV_RTX_COARSE: case OPCODE_DERIV_RTX_FINE:
 			case OPCODE_DERIV_RTY_COARSE: case OPCODE_DERIV_RTY_FINE:
-			case OPCODE_ITOF: case OPCODE_UTOF: case OPCODE_F16TOF32:
+			case OPCODE_ITOF: case OPCODE_UTOF: case OPCODE_F16TOF32: case OPCODE_DTOF:
 			case OPCODE_SAMPLE: case OPCODE_SAMPLE_C: case OPCODE_SAMPLE_C_LZ:
 			case OPCODE_SAMPLE_L: case OPCODE_SAMPLE_D: case OPCODE_SAMPLE_B:
 			case OPCODE_GATHER4: case OPCODE_GATHER4_C: case OPCODE_GATHER4_PO: case OPCODE_GATHER4_PO_C:
@@ -4049,7 +4183,11 @@ public:
 			case OPCODE_FTOI: case OPCODE_FTOU:
 			case OPCODE_UBFE: case OPCODE_IBFE: case OPCODE_BFI: case OPCODE_BFREV:
 			case OPCODE_COUNTBITS: case OPCODE_FIRSTBIT_HI: case OPCODE_FIRSTBIT_LO: case OPCODE_FIRSTBIT_SHI:
-			case OPCODE_F32TOF16:
+			case OPCODE_F32TOF16: case OPCODE_MSAD: case OPCODE_CHECK_ACCESS_FULLY_MAPPED:
+			case OPCODE_DADD: case OPCODE_DMUL: case OPCODE_DDIV: case OPCODE_DFMA: case OPCODE_DRCP:
+			case OPCODE_DMAX: case OPCODE_DMIN: case OPCODE_DMOV: case OPCODE_DMOVC:
+			case OPCODE_DEQ: case OPCODE_DGE: case OPCODE_DLT: case OPCODE_DNE:
+			case OPCODE_DTOI: case OPCODE_DTOU: case OPCODE_FTOD: case OPCODE_ITOD: case OPCODE_UTOD:
 			case OPCODE_EQ: case OPCODE_NE: case OPCODE_LT: case OPCODE_GE:
 			case OPCODE_IEQ: case OPCODE_INE: case OPCODE_ILT: case OPCODE_IGE: case OPCODE_ULT: case OPCODE_UGE:
 			case OPCODE_LD_RAW: case OPCODE_LD_STRUCTURED:
@@ -4066,8 +4204,14 @@ public:
 		}
 	}
 
+	static bool isStatusSampleOpcode(OPCODE_TYPE opcode)
+	{
+		return opcode >= OPCODE_GATHER4_S && opcode <= OPCODE_SAMPLE_C_CL_S;
+	}
+
 	static bool isTwoDestOpcode(OPCODE_TYPE opcode)
 	{
+		if (isStatusSampleOpcode(opcode)) return true;
 		switch (opcode)
 		{
 			case OPCODE_SINCOS: case OPCODE_IMUL: case OPCODE_UMUL: case OPCODE_UDIV:
@@ -4146,6 +4290,7 @@ public:
 			case OPERAND_TYPE_INPUT_PRIMITIVEID:
 			case OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
 			case OPERAND_TYPE_INPUT_COVERAGE_MASK:
+			case OPERAND_TYPE_INNER_COVERAGE:
 				return true;
 			case OPERAND_TYPE_INPUT:
 			{
@@ -4692,6 +4837,13 @@ public:
 				{
 					setDstKind(0, isIntegerTextureOperand(inst));
 				}
+				else if (isStatusSampleOpcode(op))
+				{
+					bool rawVal = op == OPCODE_LD_RAW_S || op == OPCODE_LD_STRUCTURED_S ||
+						((op == OPCODE_LD_S || op == OPCODE_LD_MS_S || op == OPCODE_LD_UAV_TYPED_S) && isIntegerTextureOperand(inst));
+					setDstKind(0, rawVal);
+					setDstKind(1, true);
+				}
 				else if (op == OPCODE_MOV && inst.ui32NumOperands >= 2)
 				{
 					const uint8_t dmask = destLaneMask(inst.asOperands[0]);
@@ -4895,7 +5047,7 @@ public:
 		}
 
 		if (var->Class == SVC_VECTOR && var->Columns > 1)
-			name += string(".") + "xyzw"[(offset / 4) % 4];
+			name += string(".") + "xyzw"[(offset / (var->Type == SVT_DOUBLE ? 8 : 4)) % 4];
 		if (var->Class == SVC_MATRIX_ROWS || var->Class == SVC_MATRIX_COLUMNS)
 		{
 			const uint32_t lane = offset / 4;
@@ -5095,6 +5247,11 @@ public:
 				string lane = translated[component];
 				if (types[component] == SVT_UINT || types[component] == SVT_INT)
 					lane = "asfloatbits(" + lane + ")";
+				else if (types[component] == SVT_DOUBLE)
+				{
+					const int sub = (swiz_offsets[component] % 8) / 4;
+					lane = string("asfloatbits(_d2u(") + lane + ")." + (sub ? "y)" : "x)");
+				}
 				value += lane;
 			}
 			if (count > 1) value = "float" + to_string(count) + "(" + value + ")";
@@ -5122,6 +5279,19 @@ public:
 			for (int component = 0; component < 4; ++component)
 			{
 				if (!(dst0.ui32CompMask & (1 << component))) continue;
+				if (types[component] == SVT_DOUBLE)
+				{
+					if (component + 1 < 4 && (dst0.ui32CompMask & (1 << (component + 1))))
+					{
+						string loMask = string(".") + "xyzw"[component];
+						string hiMask = string(".") + "xyzw"[component + 1];
+						strcpy_s(op5, src); applySwizzle(loMask.c_str(), fixImm(op5, src0, false), false);
+						strcpy_s(op6, src); applySwizzle(hiMask.c_str(), fixImm(op6, src0, false), false);
+						appendOutput(("  " + translated[component] + " = asdouble(asuint(" + op5 + "), asuint(" + op6 + "));\n").c_str());
+						++component;
+					}
+					continue;
+				}
 				bool integer = types[component] == SVT_UINT || types[component] == SVT_INT;
 				strcpy(op5, src);
 				string mask = string(".") + "xyzw"[component];
@@ -5549,7 +5719,8 @@ public:
 				if (!names.count(bufIndex))
 				{
 					string name = string(1, prefix) + to_string(bufIndex);
-					string rw = uav ? (strstr(statement, "_glc") ? "globallycoherent RW" : "RW") : "";
+					string rw = uav ? (strstr(statement, "_rov") ? "RasterizerOrdered" : "RW") : "";
+					if (uav && strstr(statement, "_glc")) rw = "globallycoherent " + rw;
 					names[bufIndex] = name;
 					(uav ? mUAVType : mTextureType)[bufIndex] = rw + "StructuredBuffer<" + name + "_t>";
 					sprintf(buffer, "struct %c%d_t {\n"
@@ -5943,8 +6114,9 @@ public:
 			}//dx9
 			else
 			{
-				if (shader->eShaderType == PIXEL_SHADER && (instr->eOpcode == OPCODE_LD_UAV_TYPED ||
-					((instr->eOpcode == OPCODE_LD_RAW || instr->eOpcode == OPCODE_LD_STRUCTURED) &&
+				if (shader->eShaderType == PIXEL_SHADER && (instr->eOpcode == OPCODE_LD_UAV_TYPED || instr->eOpcode == OPCODE_LD_UAV_TYPED_S ||
+					((instr->eOpcode == OPCODE_LD_RAW || instr->eOpcode == OPCODE_LD_STRUCTURED ||
+					  instr->eOpcode == OPCODE_LD_RAW_S || instr->eOpcode == OPCODE_LD_STRUCTURED_S) &&
 					instr->asOperands[instr->ui32NumOperands - 1].eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW)))
 					readUAV = true;
 				if (splitStore && iNr == splitStore)
@@ -7583,6 +7755,397 @@ public:
 						break;
 					}
 
+					case OPCODE_MSAD:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const uint32_t mask = instr->asOperands[0].eSelMode == OPERAND_4_COMPONENT_MASK_MODE
+							? instr->asOperands[0].ui32CompMask : 0xFu;
+						static const char *laneMasks[4] = { ".x", ".y", ".z", ".w" };
+						string expr;
+						int count = 0;
+						for (int b = 0; b < 4; ++b)
+						{
+							if (!(mask & (1u << b))) continue;
+							strcpy_s(op12, op2);
+							strcpy_s(op13, op3);
+							strcpy_s(op14, op4);
+							applySwizzle(laneMasks[b], fixImm(op12, instr->asOperands[1], true), true);
+							applySwizzle(laneMasks[b], fixImm(op13, instr->asOperands[2], true), true);
+							applySwizzle(laneMasks[b], fixImm(op14, instr->asOperands[3], true), true);
+							if (count++) expr += ", ";
+							expr += "msad4(" + ci(convertToUInt(op12)) + ", uint2(" + ci(convertToUInt(op13)) + ", 0u), uint4(" + ci(convertToUInt(op14)) + ", 0u, 0u, 0u)).x";
+						}
+						if (count > 1) expr = "uint" + to_string(count) + "(" + expr + ")";
+						sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), expr.c_str());
+						appendOutput(buffer);
+						break;
+					}
+
+					case OPCODE_CHECK_ACCESS_FULLY_MAPPED:
+						remapTarget(op1);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
+						sprintf(buffer, "  %s = asfloat(CheckAccessFullyMapped(%s) ? ~0u : 0u);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str());
+						appendOutput(buffer);
+						removeBoolean(op1);
+						break;
+
+					case OPCODE_DMOV:
+					case OPCODE_DADD:
+					case OPCODE_DMUL:
+					case OPCODE_DDIV:
+					case OPCODE_DFMA:
+					case OPCODE_DRCP:
+					case OPCODE_DMAX:
+					case OPCODE_DMIN:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const int pairs = doublePairCount(instr->asOperands[0]);
+						for (int p = 0; p < pairs; ++p)
+						{
+							string a = readDoublePair(instr->asOperands[1], op2, p);
+							string expr;
+							switch (instr->eOpcode)
+							{
+								case OPCODE_DMOV: expr = a; break;
+								case OPCODE_DRCP: expr = "rcp(" + a + ")"; break;
+								case OPCODE_DADD: expr = a + " + " + readDoublePair(instr->asOperands[2], op3, p); break;
+								case OPCODE_DMUL: expr = a + " * " + readDoublePair(instr->asOperands[2], op3, p); break;
+								case OPCODE_DDIV: expr = a + " / " + readDoublePair(instr->asOperands[2], op3, p); break;
+								case OPCODE_DMAX: expr = "max(" + a + ", " + readDoublePair(instr->asOperands[2], op3, p) + ")"; break;
+								case OPCODE_DMIN: expr = "min(" + a + ", " + readDoublePair(instr->asOperands[2], op3, p) + ")"; break;
+								case OPCODE_DFMA: expr = "fma(" + a + ", " + readDoublePair(instr->asOperands[2], op3, p) + ", " + readDoublePair(instr->asOperands[3], op4, p) + ")"; break;
+							}
+							writeDoublePair(op1, instr->asOperands[0], p, expr);
+						}
+						break;
+					}
+
+					case OPCODE_DMOVC:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const int pairs = doublePairCount(instr->asOperands[0]);
+						static const char *condMasks[2] = { ".x", ".y" };
+						for (int p = 0; p < pairs; ++p)
+						{
+							strcpy_s(op12, op2);
+							applySwizzle(condMasks[p], fixImm(op12, instr->asOperands[1], true), true);
+							string a = readDoublePair(instr->asOperands[2], op3, p);
+							string b = readDoublePair(instr->asOperands[3], op4, p);
+							writeDoublePair(op1, instr->asOperands[0], p, "(asuint(" + ci(op12) + ") ? " + a + " : " + b + ")");
+						}
+						break;
+					}
+
+					case OPCODE_DEQ:
+					case OPCODE_DGE:
+					case OPCODE_DLT:
+					case OPCODE_DNE:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const char *cmpOp = instr->eOpcode == OPCODE_DEQ ? "==" : instr->eOpcode == OPCODE_DGE ? ">=" : instr->eOpcode == OPCODE_DLT ? "<" : "!=";
+						const int pairs = (instr->asOperands[0].eSelMode == OPERAND_4_COMPONENT_MASK_MODE &&
+							((instr->asOperands[0].ui32CompMask & (instr->asOperands[0].ui32CompMask - 1)) != 0)) ? 2 : 1;
+						string expr;
+						for (int p = 0; p < pairs; ++p)
+						{
+							if (p) expr += ", ";
+							expr += "(" + readDoublePair(instr->asOperands[1], op2, p) + " " + cmpOp + " " + readDoublePair(instr->asOperands[2], op3, p) + ") ? ~0u : 0u";
+						}
+						if (pairs > 1) expr = "uint2(" + expr + ")";
+						sprintf(buffer, "  %s = asfloat(%s);\n", writeTarget(op1), expr.c_str());
+						appendOutput(buffer);
+						break;
+					}
+
+					case OPCODE_DTOF:
+					case OPCODE_DTOI:
+					case OPCODE_DTOU:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const uint32_t mask = instr->asOperands[0].eSelMode == OPERAND_4_COMPONENT_MASK_MODE
+							? instr->asOperands[0].ui32CompMask : 1u;
+						int count = 0;
+						for (int b = 0; b < 4; ++b) if (mask & (1u << b)) ++count;
+						string expr;
+						for (int p = 0; p < count; ++p)
+						{
+							if (p) expr += ", ";
+							string d = readDoublePair(instr->asOperands[1], op2, p);
+							if (instr->eOpcode == OPCODE_DTOF) expr += "(float)(" + d + ")";
+							else if (instr->eOpcode == OPCODE_DTOI) expr += "(int)(" + d + ")";
+							else expr += "(uint)(" + d + ")";
+						}
+						if (instr->eOpcode == OPCODE_DTOF)
+						{
+							if (count > 1) expr = "float" + to_string(count) + "(" + expr + ")";
+							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+						}
+						else
+						{
+							const string prefix = instr->eOpcode == OPCODE_DTOI ? "int" : "uint";
+							if (count > 1) expr = prefix + to_string(count) + "(" + expr + ")";
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), expr.c_str());
+						}
+						appendOutput(buffer);
+						break;
+					}
+
+					case OPCODE_FTOD:
+					case OPCODE_ITOD:
+					case OPCODE_UTOD:
+					{
+						remapTarget(op1);
+						removeBoolean(op1);
+						const int pairs = doublePairCount(instr->asOperands[0]);
+						static const char *srcMasks[2] = { ".x", ".y" };
+						const bool isInt = instr->eOpcode == OPCODE_ITOD;
+						const bool isUint = instr->eOpcode == OPCODE_UTOD;
+						for (int p = 0; p < pairs; ++p)
+						{
+							strcpy_s(op12, op2);
+							applySwizzle(srcMasks[p], fixImm(op12, instr->asOperands[1], isInt || isUint), isInt || isUint);
+							string srcVal = isInt ? ci(convertToInt(op12)) : isUint ? ci(convertToUInt(op12)) : ci(op12);
+							writeDoublePair(op1, instr->asOperands[0], p, "(double)(" + srcVal + ")");
+						}
+						break;
+					}
+
+					case OPCODE_SAMPLE_CL_S:
+					case OPCODE_SAMPLE_B_CL_S:
+					case OPCODE_SAMPLE_D_CL_S:
+					case OPCODE_SAMPLE_L_S:
+					case OPCODE_SAMPLE_C_CL_S:
+					case OPCODE_SAMPLE_C_LZ_S:
+					{
+						remapTarget(op1);
+						remapTarget(op2);
+						int texture = instr->asOperands[3].ui32RegisterNumber;
+						int sampler = instr->asOperands[4].ui32RegisterNumber;
+						const string &type = mTextureType[texture];
+						bool compare = instr->eOpcode == OPCODE_SAMPLE_C_CL_S || instr->eOpcode == OPCODE_SAMPLE_C_LZ_S;
+						string args = (compare ? mSamplerComparisonNames : mSamplerNames)[sampler];
+						args += ", " + textureOperand(op3, instr->asOperands[2], textureMask(type));
+						string method = "Sample";
+						switch (instr->eOpcode)
+						{
+							case OPCODE_SAMPLE_L_S: method = "SampleLevel"; break;
+							case OPCODE_SAMPLE_B_CL_S: method = "SampleBias"; break;
+							case OPCODE_SAMPLE_D_CL_S: method = "SampleGrad"; break;
+							case OPCODE_SAMPLE_C_CL_S: method = "SampleCmp"; break;
+							case OPCODE_SAMPLE_C_LZ_S: method = "SampleCmpLevelZero"; break;
+						}
+						if (instr->eOpcode == OPCODE_SAMPLE_L_S)
+						{
+							args += ", " + textureOperand(op6, instr->asOperands[5], ".x");
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+						}
+						else if (instr->eOpcode == OPCODE_SAMPLE_C_LZ_S)
+						{
+							args += ", " + textureOperand(op6, instr->asOperands[5], ".x");
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+						}
+						else if (instr->eOpcode == OPCODE_SAMPLE_CL_S)
+						{
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+							args += ", " + textureOperand(op6, instr->asOperands[5], ".x");
+						}
+						else if (instr->eOpcode == OPCODE_SAMPLE_B_CL_S)
+						{
+							args += ", " + textureOperand(op6, instr->asOperands[5], ".x");
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+							args += ", " + textureOperand(op7, instr->asOperands[6], ".x");
+						}
+						else if (instr->eOpcode == OPCODE_SAMPLE_C_CL_S)
+						{
+							args += ", " + textureOperand(op6, instr->asOperands[5], ".x");
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+							args += ", " + textureOperand(op7, instr->asOperands[6], ".x");
+						}
+						else if (instr->eOpcode == OPCODE_SAMPLE_D_CL_S)
+						{
+							string mask = textureMask(type, false, true);
+							args += ", " + textureOperand(op6, instr->asOperands[5], mask);
+							args += ", " + textureOperand(op7, instr->asOperands[6], mask);
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+							args += ", " + textureOperand(op8, instr->asOperands[7], ".x");
+						}
+						args += ", _status";
+						appendOutput("  {\n");
+						appendOutput("  uint _status = 0;\n");
+						writeTextureResult(*instr, mTextureNames[texture] + "." + method + "(" + args + ")" + resourceSwizzle(op4), integerTexture(type));
+						sprintf(buffer, "  %s = asfloatbits(_status);\n", writeTarget(op2));
+						appendOutput(buffer);
+						appendOutput("  }\n");
+						removeBoolean(op2);
+						break;
+					}
+
+					case OPCODE_GATHER4_S:
+					case OPCODE_GATHER4_C_S:
+					case OPCODE_GATHER4_PO_S:
+					case OPCODE_GATHER4_PO_C_S:
+					{
+						remapTarget(op1);
+						remapTarget(op2);
+						bool offset = instr->eOpcode == OPCODE_GATHER4_PO_S || instr->eOpcode == OPCODE_GATHER4_PO_C_S;
+						bool compare = instr->eOpcode == OPCODE_GATHER4_C_S || instr->eOpcode == OPCODE_GATHER4_PO_C_S;
+						int texture = instr->asOperands[offset ? 4 : 3].ui32RegisterNumber;
+						int sampler = instr->asOperands[offset ? 5 : 4].ui32RegisterNumber;
+						const string &type = mTextureType[texture];
+						string method = compare ? "GatherCmp" : "Gather";
+						const char *channel = strrchr(offset ? op6 : op5, '.');
+						if (channel && channel[1] == 'y') method += "Green";
+						if (channel && channel[1] == 'z') method += "Blue";
+						if (channel && channel[1] == 'w') method += "Alpha";
+						string args = (compare ? mSamplerComparisonNames : mSamplerNames)[sampler];
+						args += ", " + textureOperand(op3, instr->asOperands[2], textureMask(type));
+						if (compare)
+							args += ", " + textureOperand(offset ? op7 : op6, instr->asOperands[offset ? 6 : 5], ".x");
+						if (offset)
+							args += ", " + textureOperand(op4, instr->asOperands[3], ".xy", true);
+						else
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+						args += ", _status";
+						appendOutput("  {\n");
+						appendOutput("  uint _status = 0;\n");
+						writeTextureResult(*instr, mTextureNames[texture] + "." + method + "(" + args + ")" + resourceSwizzle(offset ? op5 : op4), integerTexture(type));
+						sprintf(buffer, "  %s = asfloatbits(_status);\n", writeTarget(op2));
+						appendOutput(buffer);
+						appendOutput("  }\n");
+						removeBoolean(op2);
+						break;
+					}
+
+					case OPCODE_LD_S:
+					case OPCODE_LD_MS_S:
+					case OPCODE_LD_UAV_TYPED_S:
+					{
+						remapTarget(op1);
+						remapTarget(op2);
+						bool uav = instr->eOpcode == OPCODE_LD_UAV_TYPED_S;
+						int slot = instr->asOperands[3].ui32RegisterNumber;
+						const string &type = (uav ? mUAVType : mTextureType)[slot];
+						const string &name = (uav ? mUAVNames : mTextureNames)[slot];
+						string args = textureOperand(op3, instr->asOperands[2], textureMask(type, !uav), true);
+						if (instr->eOpcode == OPCODE_LD_MS_S)
+							args += ", " + textureOperand(op5, instr->asOperands[4], ".x", true);
+						if (!uav)
+							args += instr->bAddressOffset ? textureOffset(*instr, type) : (", " + defaultTexOffset(type));
+						args += ", _status";
+						appendOutput("  {\n");
+						appendOutput("  uint _status = 0;\n");
+						writeTextureResult(*instr, name + ".Load(" + args + ")" + resourceSwizzle(op4), integerTexture(type));
+						sprintf(buffer, "  %s = asfloatbits(_status);\n", writeTarget(op2));
+						appendOutput(buffer);
+						appendOutput("  }\n");
+						removeBoolean(op2);
+						break;
+					}
+
+					case OPCODE_LD_RAW_S:
+					{
+						remapTarget(op1);
+						remapTarget(op2);
+						int slot = instr->asOperands[3].ui32RegisterNumber;
+						const string &name = (op4[0] == 'u' ? mUAVNames : mTextureNames)[slot];
+						string address = textureOperand(op3, instr->asOperands[2], ".x", true);
+						string mask = resourceSwizzle(op4);
+						int width = mask.find('w') != string::npos ? 4 : mask.find('z') != string::npos ? 3 : mask.find('y') != string::npos ? 2 : 1;
+						string suffix = width > 1 ? to_string(width) : "";
+						appendOutput("  {\n");
+						appendOutput("  uint _status = 0;\n");
+						writeTextureResult(*instr, name + ".Load" + suffix + "(" + address + ", _status)" + mask, true);
+						sprintf(buffer, "  %s = asfloatbits(_status);\n", writeTarget(op2));
+						appendOutput(buffer);
+						appendOutput("  }\n");
+						removeBoolean(op2);
+						break;
+					}
+
+					case OPCODE_LD_STRUCTURED_S:
+					{
+						remapTarget(op1);
+						remapTarget(op2);
+						char *idx = op3, *off = op4, *reg = op5;
+						Operand dst0 = instr->asOperands[0];
+						Operand res = instr->asOperands[4];
+						ResourceGroup group = reg[0] == 'u' ? RGROUP_UAV : RGROUP_TEXTURE;
+						applySwizzle(".x", fixImm(idx, instr->asOperands[2], true), true);
+						applySwizzle(".x", fixImm(off, instr->asOperands[3], true), true);
+						convertToInt(idx);
+						convertToInt(off);
+						const string &name = (group == RGROUP_UAV ? mUAVNames : mTextureNames).at(res.ui32RegisterNumber);
+						ResourceBinding *bindInfo = nullptr;
+						ConstantBuffer *layout = nullptr;
+						bool reflected = false;
+						if (GetResourceFromBindingPoint(group, res.ui32RegisterNumber, shader->sInfo, &bindInfo))
+						{
+							GetConstantBufferFromBindingPoint(group, bindInfo->ui32BindPoint, shader->sInfo, &layout);
+							reflected = layout && !layout->asVars.empty();
+						}
+						int swiz_offsets[4] = { 0, 4, 8, 12 };
+						for (int component = 0; component < 4; ++component)
+							swiz_offsets[component] = static_cast<int>(res.aui32Swizzle[component]) * 4;
+						appendOutput("  {\n");
+						appendOutput("  uint _status = 0;\n");
+						if (reflected)
+						{
+							unsigned int base = 0;
+							sscanf_s(off, "%u", &base);
+							string value;
+							int count = 0;
+							for (int component = 0; component < 4; ++component)
+							{
+								if (!(dst0.ui32CompMask & (1 << component))) continue;
+								ShaderVarType *var = &layout->asVars[0].sType;
+								uint32_t offset = base + swiz_offsets[component];
+								uint32_t swiz = (offset % 16) / 4;
+								int32_t vidx = -1, rebase = -1;
+								if (var->Class == SVC_STRUCT)
+									GetShaderVarFromOffset(offset / 16, &swiz, layout, &var, &vidx, &rebase);
+								string lane = "_sval" + structuredMember(var, offset);
+								if (var->Type == SVT_UINT || var->Type == SVT_INT)
+									lane = "asfloatbits(" + lane + ")";
+								if (count++) value += ", ";
+								value += lane;
+							}
+							if (count > 1) value = "float" + to_string(count) + "(" + value + ")";
+							const string &resType = (group == RGROUP_UAV ? mUAVType : mTextureType).at(res.ui32RegisterNumber);
+							size_t lt = resType.find('<'), gt = resType.rfind('>');
+							string elemType = (lt != string::npos && gt > lt) ? resType.substr(lt + 1, gt - lt - 1) : "uint";
+							appendOutput(("  " + elemType + " _sval = " + name + ".Load(" + idx + ", _status);\n").c_str());
+							appendOutput(("  " + string(writeTarget(op1)) + " = " + value + ";\n").c_str());
+						}
+						else
+						{
+							const string &resType = (group == RGROUP_UAV ? mUAVType : mTextureType).at(res.ui32RegisterNumber);
+							size_t lt = resType.find('<'), gt = resType.rfind('>');
+							string elemType = (lt != string::npos && gt > lt) ? resType.substr(lt + 1, gt - lt - 1) : "uint";
+							appendOutput(("  " + elemType + " _sval = " + name + ".Load(" + idx + ", _status);\n").c_str());
+							string value;
+							int count = 0;
+							for (int component = 0; component < 4; ++component)
+							{
+								if (!(dst0.ui32CompMask & (1 << component))) continue;
+								if (count++) value += ", ";
+								value += "asfloatbits(_sval.val[(" + string(off) + " + " + to_string(swiz_offsets[component]) + ") / 4])";
+							}
+							if (count > 1) value = "float" + to_string(count) + "(" + value + ")";
+							appendOutput(("  " + string(writeTarget(op1)) + " = " + value + ";\n").c_str());
+						}
+						sprintf(buffer, "  %s = asfloatbits(_status);\n", writeTarget(op2));
+						appendOutput(buffer);
+						appendOutput("  }\n");
+						removeBoolean(op1);
+						removeBoolean(op2);
+						break;
+					}
+
 					case OPCODE_DISCARD:
 						applySwizzle(".x", op1);
 						if (instr->eBooleanTestType == INSTRUCTION_TEST_ZERO)
@@ -7788,15 +8351,30 @@ public:
 					case OPCODE_EMIT_STREAM:
 					case OPCODE_EMITTHENCUT:
 					case OPCODE_EMITTHENCUT_STREAM:
-						appendOutput(mOutputAssignments.c_str());
-						appendOutput("  m0.Append(vertex);\n");
+					{
+						uint32_t streamIdx = (instr->eOpcode == OPCODE_EMIT_STREAM || instr->eOpcode == OPCODE_EMITTHENCUT_STREAM)
+							? instr->asOperands[0].ui32RegisterNumber : 0u;
+						auto assignIt = mStreamOutputAssignments.find(streamIdx);
+						if (assignIt != mStreamOutputAssignments.end())
+							appendOutput(assignIt->second.c_str());
+						else
+							appendOutput(mOutputAssignments.c_str());
+						string streamVar = "m" + to_string(streamIdx);
+						string vertVar = mMultiStreamGS ? ("vertex" + to_string(streamIdx)) : "vertex";
+						appendOutput(("  " + streamVar + ".Append(" + vertVar + ");\n").c_str());
 						if (instr->eOpcode == OPCODE_EMIT || instr->eOpcode == OPCODE_EMIT_STREAM)
 							break;
-						// Fall through to restart the strip after the vertex.
+						appendOutput(("  " + streamVar + ".RestartStrip();\n").c_str());
+						break;
+					}
 					case OPCODE_CUT:
 					case OPCODE_CUT_STREAM:
-						appendOutput("  m0.RestartStrip();\n");
+					{
+						uint32_t streamIdx = (instr->eOpcode == OPCODE_CUT_STREAM)
+							? instr->asOperands[0].ui32RegisterNumber : 0u;
+						appendOutput(("  m" + to_string(streamIdx) + ".RestartStrip();\n").c_str());
 						break;
+					}
 
 					case OPCODE_NOP:
 						// Used in MGSV:TPP, perhaps an artefact of having debug
@@ -7977,6 +8555,8 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		// These factors multiply to 1 modulo 2^32. FXC folds them away after range analysis.
 		if (output.find("asfloatbits(") != string::npos)
 			helpers += "#define asfloatbits(value) asfloat((asuint(value) * 3u) * 0xaaaaaaabu)\n";
+		if (output.find("_d2u(") != string::npos)
+			helpers += "uint2 _d2u(double d) { uint lo, hi; asuint(d, lo, hi); return uint2(lo, hi); }\n";
 		string prefix;
 		if (!d.bindingAliases.empty()) { prefix += d.bindingAliases; prefix += '\n'; }
 		if (!helpers.empty()) { prefix += helpers; prefix += '\n'; }

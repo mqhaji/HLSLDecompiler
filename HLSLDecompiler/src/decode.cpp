@@ -914,6 +914,10 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_DMOV:
         case OPCODE_DTOF:
         case OPCODE_FTOD:
+        case OPCODE_DTOI:
+        case OPCODE_DTOU:
+        case OPCODE_ITOD:
+        case OPCODE_UTOD:
         case OPCODE_DRCP:
         case OPCODE_COUNTBITS:
         case OPCODE_FIRSTBIT_HI:
@@ -1024,6 +1028,10 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_IMM_ATOMIC_UMIN:
         case OPCODE_DMOVC:
         case OPCODE_DFMA:
+        case OPCODE_MSAD:
+        case OPCODE_LD_S:
+        case OPCODE_LD_UAV_TYPED_S:
+        case OPCODE_LD_RAW_S:
 		{
             psInst->ui32NumOperands = 4;
             ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
@@ -1037,6 +1045,9 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_BFI:
         case OPCODE_SWAPC:
         case OPCODE_IMM_ATOMIC_CMP_EXCH:
+        case OPCODE_GATHER4_S:
+        case OPCODE_LD_MS_S:
+        case OPCODE_LD_STRUCTURED_S:
         {
             psInst->ui32NumOperands = 5;
             ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
@@ -1086,6 +1097,52 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
 					psShader->asPhase[MAIN_PHASE].ppsDecl[0],
 					&psInst->asOperands[3]);
 			}
+            break;
+        }
+        case OPCODE_GATHER4_C_S:
+        case OPCODE_GATHER4_PO_S:
+        case OPCODE_SAMPLE_L_S:
+        case OPCODE_SAMPLE_C_LZ_S:
+        case OPCODE_SAMPLE_CL_S:
+        {
+            psInst->ui32NumOperands = 6;
+            for (uint32_t i = 0; i < 6; ++i)
+                ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[i]);
+            if (eOpcode == OPCODE_GATHER4_C_S || eOpcode == OPCODE_SAMPLE_C_LZ_S)
+            {
+                MarkTextureAsShadow(psShader->sInfo,
+                    psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+                    &psInst->asOperands[3]);
+            }
+            break;
+        }
+        case OPCODE_GATHER4_PO_C_S:
+        case OPCODE_SAMPLE_B_CL_S:
+        case OPCODE_SAMPLE_C_CL_S:
+        {
+            psInst->ui32NumOperands = 7;
+            for (uint32_t i = 0; i < 7; ++i)
+                ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[i]);
+            if (eOpcode == OPCODE_GATHER4_PO_C_S || eOpcode == OPCODE_SAMPLE_C_CL_S)
+            {
+                MarkTextureAsShadow(psShader->sInfo,
+                    psShader->asPhase[MAIN_PHASE].ppsDecl[0],
+                    &psInst->asOperands[eOpcode == OPCODE_GATHER4_PO_C_S ? 4 : 3]);
+            }
+            break;
+        }
+        case OPCODE_SAMPLE_D_CL_S:
+        {
+            psInst->ui32NumOperands = 8;
+            for (uint32_t i = 0; i < 8; ++i)
+                ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[i]);
+            break;
+        }
+        case OPCODE_CHECK_ACCESS_FULLY_MAPPED:
+        {
+            psInst->ui32NumOperands = 2;
+            ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
+            ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[1]);
             break;
         }
         case OPCODE_IF:
@@ -1155,7 +1212,6 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
             ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[2]);
             break;
         }
-        case OPCODE_MSAD:
         default:
         {
             // We can hit this in practice in shaders with unsupported

@@ -511,8 +511,11 @@ static int validate_hlsl(std::string *hlsl, std::string *shaderModel)
 {
 	// Using optimisation level 0 for faster verification:
 	// Fail early on syntax errors, then check for errors specific to optimized FXC.
-	if (validate_hlsl(hlsl, shaderModel, D3DCOMPILE_OPTIMIZATION_LEVEL0) ||
-		validate_hlsl(hlsl, shaderModel, D3DCOMPILE_OPTIMIZATION_LEVEL3))
+	UINT extraFlags = 0;
+	if (hlsl->find("[] : register(") != std::string::npos)
+		extraFlags |= (1u << 20); // D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES
+	if (validate_hlsl(hlsl, shaderModel, D3DCOMPILE_OPTIMIZATION_LEVEL0 | extraFlags) ||
+		validate_hlsl(hlsl, shaderModel, D3DCOMPILE_OPTIMIZATION_LEVEL3 | extraFlags))
 		return EXIT_FAILURE;
 
 	LogInfo("    Decompiler validation pass succeeded\n");
