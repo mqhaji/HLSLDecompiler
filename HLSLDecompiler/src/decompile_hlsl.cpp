@@ -1005,9 +1005,9 @@ public:
 				string outVal = "o" + to_string(p.ui32Register) + "." + mask;
 				if (type != "float") outVal = "as" + type + "(" + outVal + ")";
 				ctrlReturn += "  _out." + field + " = " + outVal + ";\n";
-				string opVal = "op[i]." + field;
+				string opVal = "op[j]." + field;
 				if (type != "float") opVal = "asfloatbits(" + opVal + ")";
-				outUnpackPatch += "    vocp[i][" + to_string(p.ui32Register) + "]." + mask + " = " + opVal + ";\n";
+				outUnpackPatch += "    vocp[j][" + to_string(p.ui32Register) + "]." + mask + " = " + opVal + ";\n";
 				// Match passthrough output field to input field by semantic name+index.
 				for (uint32_t j = 0; j < info.ui32NumInputSignatures; ++j)
 				{
@@ -1104,7 +1104,7 @@ public:
 		if (outSlots && outCP)
 		{
 			mHullPatchFuncHeader += "  float4 vocp[" + to_string(outCP) + "][" + to_string(outSlots) + "];\n";
-			mHullPatchFuncHeader += "  [unroll] for (int i = 0; i < " + to_string(outCP) + "; ++i) {\n" + outUnpackPatch + "  }\n";
+			mHullPatchFuncHeader += "  [unroll] for (int j = 0; j < " + to_string(outCP) + "; ++j) {\n" + outUnpackPatch + "  }\n";
 		}
 		if (patchSlots)
 			mHullPatchFuncHeader += "  float4 o[" + to_string(patchSlots) + "] = (float4[" + to_string(patchSlots) + "])0;\n";
@@ -5526,6 +5526,41 @@ public:
 				{
 					markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
 				}
+				// Hull shader instance/control-point IDs are small integers (and compile-time constants inside [unroll]
+				// fork/join loops). Keep temps holding them (or feeding HS dynamic array indices) in uint temps so FXC
+				// cannot constant-fold them as subnormal floats to 0.
+				if (shader->eShaderType == HULL_SHADER)
+				{
+					for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
+					{
+						const Operand &o = inst.asOperands[k];
+						for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
+						{
+							if (o.psSubOperand[s] != nullptr && o.psSubOperand[s]->eType == OPERAND_TYPE_TEMP &&
+								o.psSubOperand[s]->ui32RegisterNumber < numTemps)
+							{
+								const uint32_t r = o.psSubOperand[s]->ui32RegisterNumber;
+								const uint8_t sm = srcLaneMask(*o.psSubOperand[s], 0xFu);
+								const uint8_t m = static_cast<uint8_t>(rawMask[r] & sm);
+								if (m) markWordTemp(r, m);
+							}
+						}
+					}
+					if (!isNonWritingOpcode(op) && inst.ui32NumOperands >= 2 && inst.asOperands[0].eType == OPERAND_TYPE_TEMP)
+					{
+						for (uint32_t k = 1; k < inst.ui32NumOperands; ++k)
+						{
+							const OPERAND_TYPE st = inst.asOperands[k].eType;
+							if (st == OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID ||
+								st == OPERAND_TYPE_INPUT_FORK_INSTANCE_ID ||
+								st == OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID)
+							{
+								markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
+								break;
+							}
+						}
+					}
+				}
 
 				if (isNonWritingOpcode(op) || inst.ui32NumOperands == 0) continue;
 
@@ -7037,7 +7072,16 @@ public:
 			{
 				if (inSubPhase)
 				{
-					appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+					if (mHullPhaseInstanced)
+					{
+						appendOutput("  }\n");
+						appendOutput("  }\n");
+						mHullPhaseInstanced = false;
+					}
+					else
+					{
+						appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+					}
 					inSubPhase = false;
 					hullPhaseDoWhile = false;
 				}
@@ -7074,6 +7118,7 @@ public:
 					if (count > 1)
 					{
 						const char *idName = isFork ? "vForkInstanceID" : "vJoinInstanceID";
+						appendOutput("  {\n");
 						appendOutput(("  [unroll] for (uint " + string(idName) + " = 0; " + idName + " < " + to_string(count) + "; ++" + idName + ") {\n").c_str());
 						mHullPhaseInstanced = true;
 					}
@@ -9742,7 +9787,19 @@ public:
 
 		if (isHull)
 		{
-			if (inSubPhase) appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+			if (inSubPhase)
+			{
+				if (mHullPhaseInstanced)
+				{
+					appendOutput("  }\n");
+					appendOutput("  }\n");
+					mHullPhaseInstanced = false;
+				}
+				else
+				{
+					appendOutput(hullPhaseDoWhile ? "  } while (false);\n" : "  }\n");
+				}
+			}
 			if (!mInHullPatchFunc)
 			{
 				if (!ctrlReturned && !mOutputAssignments.empty()) appendOutput(mOutputAssignments.c_str());
