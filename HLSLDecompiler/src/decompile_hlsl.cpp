@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <vector>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
 #include <bitset>
@@ -189,6 +190,9 @@ public:
 	bool mHullPhaseInstanced = false;
 	string mHullPatchFuncHeader;
 	string mHullPatchFuncFooter;
+	bool mHasSubroutines = false;
+	bool mInSubroutine = false;
+	size_t mSubroutineDeclBackOffset = 0;
 	set<pair<ResourceGroup, uint32_t>> mWordBuffers;
 	string mRuntimeInput;
 
@@ -1156,8 +1160,17 @@ public:
 		if (shader->eShaderType == GEOMETRY_SHADER) return WriteGeometrySignature(shader);
 		if (shader->eShaderType == DOMAIN_SHADER) return WriteDomainSignature(shader);
 		if (shader->eShaderType == HULL_SHADER) return WriteHullSignature(shader);
-		string attributes, args, generatedInputs, locals;
+		string attributes, args, generatedInputs, locals, subGlobals, subForwardDecls;
 		const ShaderInfo &info = *shader->sInfo;
+		if (mHasSubroutines)
+		{
+			set<uint32_t> labelIds;
+			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+				if (inst.eOpcode == OPCODE_LABEL && inst.ui32NumOperands >= 1)
+					labelIds.insert(inst.asOperands[0].ui32RegisterNumber);
+			for (uint32_t id : labelIds)
+				subForwardDecls += "void _sub_l" + to_string(id) + "();\n";
+		}
 		for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
 		{
 			if (decl.eOpcode == OPCODE_DCL_THREAD_GROUP)
@@ -1184,9 +1197,20 @@ public:
 				default: continue;
 			}
 			string &inputs = (semantic == "SV_Coverage" || semantic == "SV_InnerCoverage") ? generatedInputs : args;
-			inputs += "  uint" + width + " " + reg + " : " + semantic + ",\n";
+			if (mHasSubroutines)
+			{
+				const string fullType = "uint" + width;
+				subGlobals += "static " + fullType + " " + reg + ";\n";
+				inputs += "  " + fullType + " in_" + reg + " : " + semantic + ",\n";
+				locals += "  " + reg + " = in_" + reg + ";\n";
+				mRuntimeInput = "in_" + reg + (width.empty() ? "" : ".x");
+			}
+			else
+			{
+				inputs += "  uint" + width + " " + reg + " : " + semantic + ",\n";
+				mRuntimeInput = reg + (width.empty() ? "" : ".x");
+			}
 			nativeUintInputs.insert(reg);
-			mRuntimeInput = reg + (width.empty() ? "" : ".x");
 		}
 
 		if (shader->eShaderType == COMPUTE_SHADER)
@@ -1200,10 +1224,19 @@ public:
 			{
 				if (args.find("SV_GroupID") == string::npos)
 				{
-					args += "  uint3 vThreadGroupID : SV_GroupID,\n";
+					if (mHasSubroutines)
+					{
+						subGlobals += "static uint3 vThreadGroupID;\n";
+						args += "  uint3 in_vThreadGroupID : SV_GroupID,\n";
+						locals += "  vThreadGroupID = in_vThreadGroupID;\n";
+					}
+					else
+					{
+						args += "  uint3 vThreadGroupID : SV_GroupID,\n";
+					}
 					nativeUintInputs.insert("vThreadGroupID");
 				}
-				mRuntimeInput = "vThreadGroupID.x";
+				mRuntimeInput = mHasSubroutines ? "in_vThreadGroupID.x" : "vThreadGroupID.x";
 			}
 		}
 
@@ -1285,13 +1318,17 @@ public:
 					name = (output ? "out_" : "in_") + reg + "_" + mask;
 					if (output && reg == "oStencilRef")
 					{
-						locals += "  float " + reg + " = 0;\n";
+						if (mHasSubroutines) subGlobals += "static float " + reg + ";\n";
+						else locals += "  float " + reg + " = 0;\n";
 						mOutputAssignments += "  " + name + " = asuint(" + reg + ");\n";
 					}
 					else
 					{
 						if (declared.insert(reg).second)
-							locals += "  float4 " + reg + " = 0;\n";
+						{
+							if (mHasSubroutines) subGlobals += "static float4 " + reg + ";\n";
+							else locals += "  float4 " + reg + " = 0;\n";
+						}
 						string lanes = reg + "." + mask;
 						string field = array ? name + "[0]" : name;
 						if (output)
@@ -1305,6 +1342,16 @@ public:
 							locals += "  " + lanes + " = " + value + ";\n";
 						}
 					}
+				}
+				else if (mHasSubroutines)
+				{
+					name = (output ? "out_" : "in_") + reg;
+					if (declared.insert(reg).second)
+						subGlobals += "static " + type + width + " " + reg + ";\n";
+					if (output)
+						mOutputAssignments += "  " + name + " = " + reg + ";\n";
+					else
+						locals += "  " + reg + " = " + name + ";\n";
 				}
 				if (!output && !face && mRuntimeInput.empty() && param.ui32ReadWriteMask)
 					mRuntimeInput = "asuint(" + name + (array ? "[0].x)" : ".x)");
@@ -1324,7 +1371,13 @@ public:
 		args += generatedInputs;
 		emit(info.psOutputSignatures, info.ui32NumOutputSignatures, true);
 		if (!args.empty()) args.resize(args.size() - 2);
-		string signature = "\n" + attributes + "void main(\n" + args + ")\n{\n" + locals;
+		string signature = "\n";
+		if (mHasSubroutines)
+		{
+			signature += subGlobals + subForwardDecls + "\n";
+			mSubroutineDeclBackOffset = (attributes + "void main(\n" + args + ")\n{\n" + locals).size() + 1;
+		}
+		signature += attributes + "void main(\n" + args + ")\n{\n" + locals;
 		mOutput.insert(mOutput.end(), signature.begin(), signature.end());
 	}
 
@@ -5034,6 +5087,8 @@ public:
 			case OPCODE_LOOP: case OPCODE_ENDLOOP:
 			case OPCODE_BREAK: case OPCODE_BREAKC: case OPCODE_CONTINUE: case OPCODE_CONTINUEC:
 			case OPCODE_RET: case OPCODE_RETC: case OPCODE_DISCARD:
+			case OPCODE_ABORT: case OPCODE_DEBUG_BREAK:
+			case OPCODE_CALL: case OPCODE_CALLC: case OPCODE_LABEL: case OPCODE_INTERFACE_CALL:
 			case OPCODE_SYNC: case OPCODE_EMIT: case OPCODE_CUT: case OPCODE_EMITTHENCUT:
 			case OPCODE_EMIT_STREAM: case OPCODE_CUT_STREAM: case OPCODE_EMITTHENCUT_STREAM:
 			case OPCODE_STORE_UAV_TYPED: case OPCODE_STORE_RAW: case OPCODE_STORE_STRUCTURED:
@@ -5307,6 +5362,10 @@ public:
 		}
 
 		// Build CFG successor list.
+		unordered_map<uint32_t, size_t> labelIndex;
+		for (size_t i = 0; i < n; ++i)
+			if (code[i].eOpcode == OPCODE_LABEL && code[i].ui32NumOperands >= 1)
+				labelIndex[code[i].asOperands[0].ui32RegisterNumber] = i;
 		vector<vector<size_t>> succ(n);
 		for (size_t i = 0; i < n; ++i)
 		{
@@ -5357,6 +5416,13 @@ public:
 			{
 				const auto &b = blocks[instBlock[i]];
 				if (b.start + 1 < n) succ[i].push_back(b.start + 1);
+				if (next < n) succ[i].push_back(next);
+			}
+			else if (op == OPCODE_CALL || op == OPCODE_CALLC)
+			{
+				const Operand &lblOp = code[i].asOperands[op == OPCODE_CALLC ? 1 : 0];
+				auto lit = labelIndex.find(lblOp.ui32RegisterNumber);
+				if (lit != labelIndex.end()) succ[i].push_back(lit->second);
 				if (next < n) succ[i].push_back(next);
 			}
 			else if (op == OPCODE_RET)
@@ -5452,6 +5518,7 @@ public:
 			Operand srcOp;
 		};
 		vector<uint8_t> loopEntryRaw(blocks.size() * stride, 0);
+		unordered_map<uint32_t, vector<uint8_t>> labelEntryRaw;
 		vector<RawCopyEdge> rawCopyEdges;
 		vector<uint8_t> merged(numTemps, 0);
 		bool rawChanged = true;
@@ -5641,6 +5708,37 @@ public:
 					inst.asOperands[0].eType == OPERAND_TYPE_TEMP && hasSubnormalLiteral(inst.asOperands[1]))
 				{
 					markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
+				}
+				if (mHasSubroutines)
+				{
+					if (op == OPCODE_CALL || op == OPCODE_CALLC)
+					{
+						const Operand &lblOp = inst.asOperands[op == OPCODE_CALLC ? 1 : 0];
+						auto &entry = labelEntryRaw[lblOp.ui32RegisterNumber];
+						if (entry.empty()) entry.assign(numTemps, 0);
+						for (uint32_t r = 0; r < numTemps; ++r)
+						{
+							const uint8_t next = static_cast<uint8_t>(entry[r] | rawMask[r]);
+							if (next != entry[r]) { entry[r] = next; rawChanged = true; }
+							const uint8_t m = stride ? static_cast<uint8_t>(rawMask[r] & liveBefore[i * stride + r]) : rawMask[r];
+							if (m) markWordTemp(r, m);
+						}
+					}
+					else if (op == OPCODE_RET || op == OPCODE_RETC)
+					{
+						for (uint32_t r = 0; r < numTemps; ++r)
+						{
+							const uint8_t m = stride ? static_cast<uint8_t>(rawMask[r] & liveBefore[i * stride + r]) : rawMask[r];
+							if (m) markWordTemp(r, m);
+						}
+					}
+					else if (op == OPCODE_LABEL && inst.ui32NumOperands >= 1)
+					{
+						auto it = labelEntryRaw.find(inst.asOperands[0].ui32RegisterNumber);
+						if (it != labelEntryRaw.end()) rawMask = it->second;
+						else rawMask.assign(numTemps, 0);
+						continue;
+					}
 				}
 				if (op == OPCODE_MOVC && !inst.bSaturate && inst.ui32NumOperands >= 4 &&
 					inst.asOperands[0].eType == OPERAND_TYPE_TEMP &&
@@ -6780,15 +6878,18 @@ public:
 					}
 					auto literal = [&](uint32_t bits) { return mIntegerICB ? to_string(bits) + "u" : floatLiteral(bits); };
 					string type = mIntegerICB ? "uint4" : "float4";
-					string icb = "  const " + type + " icb[] = {\n";
+					string icb = (mHasSubroutines ? "static const " : "  const ") + type + " icb[] = {\n";
 					for (uint32_t i = 0; i < decl.ui32NumOperands; ++i)
 					{
 						const ICBVec4 &v = decl.asImmediateConstBuffer[i];
 						icb += "    " + type + "(" + literal(v.a) + ", " + literal(v.b) + ", " + literal(v.c) + ", " + literal(v.d) + ")";
 						icb += i + 1 == decl.ui32NumOperands ? "\n" : ",\n";
 					}
-					icb += "  };\n";
-					mOutput.insert(mOutput.end(), icb.begin(), icb.end());
+					icb += mHasSubroutines ? "};\n" : "  };\n";
+					if (mHasSubroutines)
+						mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), icb.begin(), icb.end());
+					else
+						mOutput.insert(mOutput.end(), icb.begin(), icb.end());
 					break;
 				}
 			}
@@ -7336,10 +7437,13 @@ public:
 				char varName[opcodeSize];
 				sscanf_s(op1, "%[^[][%d]", varName, opcodeSize, &numIndex);
 				if (shader->eShaderType == GEOMETRY_SHADER || NeedsArrayInitializer(*instructions, atoi(varName + 1)))
-					sprintf(buffer, "  float4 %s[%d] = (float4[%d])0;\n", varName, numIndex, numIndex);
+					sprintf(buffer, "%sfloat4 %s[%d] = (float4[%d])0;\n", mHasSubroutines ? "static " : "  ", varName, numIndex, numIndex);
 				else
-					sprintf(buffer, "  float4 %s[%d];\n", varName, numIndex);
-				mOutput.insert(mOutput.end(), buffer, buffer + strlen(buffer));
+					sprintf(buffer, "%sfloat4 %s[%d];\n", mHasSubroutines ? "static " : "  ", varName, numIndex);
+				if (mHasSubroutines)
+					mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), buffer, buffer + strlen(buffer));
+				else
+					mOutput.insert(mOutput.end(), buffer, buffer + strlen(buffer));
 			}
 			else if (!strcmp(statement, "dcl_input"))
 			{
@@ -7386,12 +7490,16 @@ public:
 					}
 				}
 				string declarations;
-				if (!floats.empty()) declarations += "  float4 " + floats + ";\n";
-				if (!min16Floats.empty()) declarations += "  min16float4 " + min16Floats + ";\n";
-				if (!min10Floats.empty()) declarations += "  min10float4 " + min10Floats + ";\n";
-				if (!words.empty()) declarations += "  uint4 " + words + ";\n";
+				const string prefix = mHasSubroutines ? "static " : "  ";
+				if (!floats.empty()) declarations += prefix + "float4 " + floats + ";\n";
+				if (!min16Floats.empty()) declarations += prefix + "min16float4 " + min16Floats + ";\n";
+				if (!min10Floats.empty()) declarations += prefix + "min10float4 " + min10Floats + ";\n";
+				if (!words.empty()) declarations += prefix + "uint4 " + words + ";\n";
 				declarations += "\n";
-				mOutput.insert(mOutput.end(), declarations.begin(), declarations.end());
+				if (mHasSubroutines)
+					mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), declarations.begin(), declarations.end());
+				else
+					mOutput.insert(mOutput.end(), declarations.begin(), declarations.end());
 			}
 			// For Geometry Shaders, e.g. dcl_stream m0  TODO: make it StreamN, add to varlist
 			// For Geometry Shaders, e.g. dcl_maxout n
@@ -7423,6 +7531,9 @@ public:
 					strcmp(statement, "dcl_hs_max_tessfactor") &&
 					strcmp(statement, "dcl_hs_fork_phase_instance_count") &&
 					strcmp(statement, "dcl_hs_join_phase_instance_count") &&
+					strcmp(statement, "dcl_function_body") &&
+					strcmp(statement, "dcl_function_table") &&
+					strcmp(statement, "dcl_interface") &&
 					!((shader->eShaderType == DOMAIN_SHADER || isHull) && !strcmp(statement, "dcl_input")))
 				{
 					// Other declarations, unforeseen.
@@ -7457,7 +7568,7 @@ public:
 					appendOutput(("  if (_write" + to_string(splitStore) + ") {\n").c_str());
 					splitStore = 0;
 				}
-				if (!mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && (instr->eOpcode == OPCODE_RET || (!isHull && instr->eOpcode == OPCODE_RETC)))
+				if (!mInSubroutine && !mOutputAssignments.empty() && shader->eShaderType != GEOMETRY_SHADER && (instr->eOpcode == OPCODE_RET || (!isHull && instr->eOpcode == OPCODE_RETC)))
 				{
 					appendOutput(mOutputAssignments.c_str());
 					if (isHull && !mInHullPatchFunc && instr->eOpcode == OPCODE_RET)
@@ -9892,6 +10003,47 @@ public:
 						removeBoolean(op1);
 						break;
 
+					case OPCODE_ABORT:
+						appendOutput(shader->eShaderType == PIXEL_SHADER ? "  discard;\n" : "  /* abort */\n");
+						break;
+
+					case OPCODE_DEBUG_BREAK:
+						appendOutput("  /* debugbreak */\n");
+						break;
+
+					case OPCODE_LABEL:
+						appendOutput("}\n\n");
+						mInSubroutine = true;
+						appendOutput(("void _sub_l" + to_string(instr->asOperands[0].ui32RegisterNumber) + "()\n{\n").c_str());
+						break;
+
+					case OPCODE_CALL:
+						appendOutput(("  _sub_l" + to_string(instr->asOperands[0].ui32RegisterNumber) + "();\n").c_str());
+						break;
+
+					case OPCODE_CALLC:
+					{
+						remapTarget(op1);
+						string test;
+						if (mPendingCmpInst == iNr && !mPendingCmp.empty())
+						{
+							test = instr->eBooleanTestType == INSTRUCTION_TEST_ZERO ? ("!(" + mPendingCmp + ")") : mPendingCmp;
+							mPendingCmp.clear();
+							mPendingCmpInst = SIZE_MAX;
+						}
+						else
+						{
+							applySwizzle(".x", op1);
+							test = "asuint(" + ci(op1) + (instr->eBooleanTestType == INSTRUCTION_TEST_ZERO ? ") == 0" : ") != 0");
+						}
+						appendOutput(("  if (" + test + ") _sub_l" + to_string(instr->asOperands[1].ui32RegisterNumber) + "();\n").c_str());
+						break;
+					}
+
+					case OPCODE_INTERFACE_CALL:
+						appendOutput(("  /* fcall " + string(op1) + " */\n").c_str());
+						break;
+
 					case OPCODE_RET:
 						if (mInHullPatchFunc)
 						{
@@ -9903,7 +10055,7 @@ public:
 									appendOutput("  break;\n");
 							}
 						}
-						else if (!isHull && iNr + 1 < inst_count)
+						else if (!isHull && iNr + 1 < inst_count && (*instructions)[iNr + 1].eOpcode != OPCODE_LABEL)
 							appendOutput("  return;\n");
 						break;
 
@@ -10114,8 +10266,13 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		Shader *shader = decoded.get();
 		if (!shader) return string();
 		d.model51 = shader->ui32MajorVersion == 5 && shader->ui32MinorVersion == 1;
-		if (!shader->dx9Shader && !params.ZeroOutput && shader->eShaderType != HULL_SHADER && shader->asPhase[MAIN_PHASE].ppsInst[0].empty())
-			throw runtime_error("No instructions in the main shader phase");
+		if (!shader->dx9Shader && !params.ZeroOutput && shader->eShaderType != HULL_SHADER)
+		{
+			if (shader->asPhase[MAIN_PHASE].ppsInst[0].empty())
+				throw runtime_error("No instructions in the main shader phase");
+			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+				if (inst.eOpcode == OPCODE_LABEL) { d.mHasSubroutines = true; break; }
+		}
 
 		if (shader->dx9Shader)
 		{

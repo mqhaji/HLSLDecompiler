@@ -835,4 +835,36 @@ void eq_mixed_tgsm_atomic(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         InterlockedMax(mixedTgsmOut[gid.x].umax, shMixed[s].umax);
     }
 }
+#elif defined(EQ_SUBROUTINE_CALL)
+cbuffer SubParams : register(b0)
+{
+    uint4 subSel;
+    float4 subIn;
+};
+RWStructuredBuffer<float4> subOut : register(u0);
+
+float4 SubHelper(uint k, float4 v)
+{
+    float4 a = v + (float)(k + 1u) * 0.25;
+    a = sin(a) * 1.5 + cos(a * 0.5);
+    a = a * a + float4(0.1, 0.2, 0.3, 0.4);
+    a = sqrt(abs(a) + 0.01);
+    return a * (float)(k + 2u) * 0.5;
+}
+
+[numthreads(8, 1, 1)]
+void eq_subroutine_call(uint3 tid : SV_DispatchThreadID)
+{
+    uint sel = (tid.x + subSel.x) & 3u;
+    float4 v = subIn + (float)tid.x * 0.125;
+    float4 r = 0;
+    [call] switch (sel)
+    {
+        case 0: r = SubHelper(0u, v); break;
+        case 1: r = SubHelper(1u, v * 1.25); break;
+        case 2: r = SubHelper(2u, v - 0.5); break;
+        default: r = SubHelper(3u, v * 0.75 + 0.25); break;
+    }
+    subOut[tid.x] = r;
+}
 #endif

@@ -839,6 +839,8 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_DEFAULT:
         case OPCODE_ENDSWITCH:
         case OPCODE_NOP:
+        case OPCODE_ABORT:
+        case OPCODE_DEBUG_BREAK:
 		case OPCODE_HS_CONTROL_POINT_PHASE:
 		case OPCODE_HS_FORK_PHASE:
 		case OPCODE_HS_JOIN_PHASE:
@@ -865,6 +867,7 @@ const uint32_t* DeocdeInstruction(const uint32_t* pui32Token, Instruction* psIns
         case OPCODE_CASE:
         case OPCODE_SWITCH:
         case OPCODE_LABEL:
+        case OPCODE_CALL:
         {
             psInst->ui32NumOperands = 1;
             ui32OperandOffset += DecodeOperand(pui32Token+ui32OperandOffset, &psInst->asOperands[0]);
