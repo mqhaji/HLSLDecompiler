@@ -393,7 +393,10 @@ static void ReadResources(const uint32_t* pui32Tokens,//in
 			//Find the constant buffer whose name matches the resource at the given resource binding point
 			for(cbufIndex=0; cbufIndex < psShaderInfo->ui32NumConstantBuffers; cbufIndex++)
 			{
-				if(psConstantBuffers[cbufIndex].Name == psResBindings[i].Name)
+				const std::string& cbName = psConstantBuffers[cbufIndex].Name;
+				const std::string& resName = psResBindings[i].Name;
+				if(cbName == resName ||
+					(cbName.size() > resName.size() && cbName.compare(0, resName.size(), resName) == 0 && cbName[resName.size()] == '['))
 				{
 					psShaderInfo->aui32ResourceMap[eRGroup][psResBindings[i].ui32BindPoint] = cbufIndex;
 				}

@@ -1404,4 +1404,141 @@ float4 eq_ps_tiled_all_and_double_absneg(float4 p : SV_Position, float2 uv : TEX
             + (CheckAccessFullyMapped(st6) ? 64u : 0u) + (CheckAccessFullyMapped(st7) ? 128u : 0u);
     return a + b + c + asfloat(raw) * 0.0 + si.a + sl + sclz + gpoc + float4(lodC, lodU, invWH.x + (float)dnegabs, (float)ok + invWH.y);
 }
+
+#elif defined(EQ_CS_MATRICES_X0_NEG_SWITCH)
+struct EqDynItem {
+    float4 head;
+    uint arr[4];
+    float4 tail;
+};
+StructuredBuffer<EqDynItem> eqSbDyn : register(t0);
+RWStructuredBuffer<float4> eqRwDyn : register(u0);
+cbuffer EqMatCB : register(b0) {
+    row_major float3x4 mRow34;
+    column_major float3x4 mCol34;
+    row_major float4x3 mRow43;
+    float3x3 m33;
+    float4x4 mArr[2];
+    bool bFlag;
+    uint idx;
+    int sIdx;
+};
+
+[numthreads(4, 1, 1)]
+void eq_cs_matrices_x0_neg_switch(uint3 tid : SV_DispatchThreadID) {
+    uint k = (idx + tid.x) & 3u;
+    uint dynVal = eqSbDyn[tid.x & 1u].arr[k];
+
+    float4 v = float4(1.0 + tid.x, 2.0, 3.0, 1.0);
+    float3 r1 = mul(mRow34, v);
+    float3 r2 = mul(mCol34, v);
+    float4 r3 = mul(mRow43, r1);
+    float3 r4 = mul(m33, r2);
+    float4 r5 = mul(mArr[k & 1u], v);
+
+    uint localArr[4] = { 1u, 2u, 3u, 4u };
+    localArr[k] = dynVal + 1u;
+    uint readBack = localArr[(k + 1u) & 3u] + localArr[k];
+
+    int sw = 0;
+    [branch] switch (sIdx - 2) {
+        case -2: sw = 11; break;
+        case -1: sw = 22; break;
+        case 0:  sw = 33; break;
+        default: sw = 44; break;
+    }
+
+    float fFlag = bFlag ? 10.0 : -5.0;
+    eqRwDyn[tid.x] = r3 + r5 + float4(r4, fFlag) + float4((float)readBack, (float)sw, (float)dynVal, 0.0);
+}
+
+#elif defined(EQ_HS_JOIN_PHASE)
+struct EqHsJoinIn { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct EqHsJoinOut { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct EqHsJoinPatch {
+    float edges[4] : SV_TessFactor;
+    float inside[2] : SV_InsideTessFactor;
+    float extra[4] : EXTRA0;
+};
+EqHsJoinPatch EqHsJoinPC(InputPatch<EqHsJoinIn, 3> ip, OutputPatch<EqHsJoinOut, 4> op) {
+    EqHsJoinPatch o;
+    [unroll] for (uint i = 0; i < 4; ++i) {
+        o.edges[i] = max(1.0, abs(op[i].pos.x) + (float)(i + 1));
+        o.extra[i] = op[i].uv.x + ip[i % 3].uv.y;
+    }
+    o.inside[0] = (o.edges[0] + o.edges[2]) * 0.5;
+    o.inside[1] = (o.edges[1] + o.edges[3]) * 0.5;
+    return o;
+}
+[domain("quad")]
+[partitioning("fractional_odd")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(4)]
+[patchconstantfunc("EqHsJoinPC")]
+EqHsJoinOut eq_hs_join_phase(InputPatch<EqHsJoinIn, 3> ip, uint id : SV_OutputControlPointID) {
+    EqHsJoinOut o;
+    uint k = id % 3u;
+    o.pos = ip[k].pos + float4((float)id * 0.25, 0, 0, 0);
+    o.uv = ip[k].uv + ip[(k + 1u) % 3u].uv * 0.5;
+    return o;
+}
+
+#elif defined(EQ_CS_SM51_UAV_ARRAYS)
+struct EqS51 { uint a; int b; float2 c; };
+StructuredBuffer<EqS51> eqSbArr[2] : register(t0, space1);
+ByteAddressBuffer eqRawArr[2] : register(t2, space1);
+RWStructuredBuffer<EqS51> eqRwSbArr[2] : register(u0, space2);
+RWByteAddressBuffer eqRwRawArr[2] : register(u2, space2);
+RWTexture2D<uint> eqRwTexArr[2] : register(u4, space2);
+cbuffer EqC51 : register(b0, space0) { uint sel; };
+
+[numthreads(4, 1, 1)]
+void eq_cs_sm51_uav_arrays(uint3 tid : SV_DispatchThreadID) {
+    uint i = (sel + tid.x) & 1u;
+    EqS51 v = eqSbArr[NonUniformResourceIndex(i)][tid.x];
+    uint r = eqRawArr[NonUniformResourceIndex(i)].Load(tid.x * 4u);
+    uint old1, old2;
+    InterlockedAdd(eqRwSbArr[NonUniformResourceIndex(i)][tid.x].a, v.a + r, old1);
+    InterlockedMin(eqRwSbArr[NonUniformResourceIndex(i)][tid.x].b, v.b);
+    eqRwRawArr[NonUniformResourceIndex(i)].InterlockedXor(tid.x * 4u, old1, old2);
+    InterlockedMax(eqRwTexArr[NonUniformResourceIndex(i)][uint2(tid.x, 0)], old2 ^ r);
+}
+
+#elif defined(EQ_PS_UINT_RT_DEPTH_LE)
+struct EqPsIntOut {
+    uint4 col : SV_Target0;
+    float depth : SV_DepthLessEqual;
+};
+cbuffer EqC3 : register(b0) { uint4 mask; };
+EqPsIntOut eq_ps_uint_rt_depth_le(noperspective centroid float4 p : SV_Position, float2 uv : TEXCOORD0) {
+    EqPsIntOut o;
+    o.col = uint4(uint2(p.xy), asuint(uv.x), asuint(uv.y)) ^ mask;
+    o.depth = saturate(uv.y * 0.5 + 0.1);
+    return o;
+}
+
+#elif defined(EQ_PS_INTERFACE_ARRAY)
+interface EqIOp { float4 Eval(float4 x, uint k); };
+class EqCArr : EqIOp {
+    float4 table[4];
+    float4 Eval(float4 x, uint k) { return x + table[k & 3u]; }
+};
+class EqCZero : EqIOp {
+    float4 Eval(float4 x, uint k) { return x * 0.5 + (float)k; }
+};
+EqIOp eqGOp;
+cbuffer EqCB4 : register(b0) { EqCArr eqGArrInst; uint eqGK; };
+float4 EqHelperSub(float4 v) {
+    float4 r = v;
+    [loop] for (uint i = 0; i < 3; ++i) r = sin(r) + 0.25;
+    return r;
+}
+float4 eq_ps_interface_array(float4 col : COLOR0) : SV_Target0 {
+    float4 a = eqGOp.Eval(col, eqGK);
+    [branch] switch (eqGK & 1u) {
+        case 0: a = EqHelperSub(a); break;
+        default: a = EqHelperSub(a * 2.0); break;
+    }
+    return a;
+}
 #endif

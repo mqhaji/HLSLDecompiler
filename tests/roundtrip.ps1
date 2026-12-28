@@ -87,7 +87,12 @@ $cases = @(
     @("ps_4_0", "eq_ps_40_deriv"),
     @("gs_4_0", "eq_gs_40_emit_cut"),
     @("ps_5_0", "eq_ps_deriv_sat_and_gather_po"),
-    @("ps_5_0", "eq_ps_tiled_all_and_double_absneg")
+    @("ps_5_0", "eq_ps_tiled_all_and_double_absneg"),
+    @("cs_5_0", "eq_cs_matrices_x0_neg_switch"),
+    @("hs_5_0", "eq_hs_join_phase"),
+    @("cs_5_1", "eq_cs_sm51_uav_arrays"),
+    @("ps_5_0", "eq_ps_uint_rt_depth_le"),
+    @("ps_5_0", "eq_ps_interface_array")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {
@@ -127,10 +132,32 @@ foreach ($case in $cases) {
                 throw "Lost [precise] modifier on double ops in $file.new.asm"
             }
         }
-        if ($entry -eq "eq_ps_interface") {
+        if ($entry -eq "eq_ps_interface" -or $entry -eq "eq_ps_interface_array") {
             $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
-            if ($newAsm -notmatch 'dcl_interface\b' -or $newAsm -notmatch 'dcl_interface_dynamicindexed\b' -or $newAsm -notmatch '\bfcall\b') {
+            if ($newAsm -notmatch 'dcl_interface\b' -or $newAsm -notmatch '\bfcall\b') {
                 throw "Lost D3D11 dynamic shader linkage instructions in $file.new.asm"
+            }
+            if ($entry -eq "eq_ps_interface" -and $newAsm -notmatch 'dcl_interface_dynamicindexed\b') {
+                throw "Lost dcl_interface_dynamicindexed in $file.new.asm"
+            }
+        }
+        if ($entry -eq "eq_cs_matrices_x0_neg_switch") {
+            $hlslCheck = Get-Content -LiteralPath $path -Raw
+            if ($hlslCheck -notmatch 'uint4 x0\[4\]') {
+                throw "Did not declare integer indexable temp x0 as uint4 in $file"
+            }
+            $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
+            if ($newAsm -notmatch 'mov x0\[0\]\.x, l\(1\)') {
+                throw "Denorm-flushed integer literal in x0[0].x in $file.new.asm"
+            }
+        }
+        if ($entry -eq "eq_hs_join_phase") {
+            $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
+            if ($newAsm -notmatch 'hs_join_phase') {
+                throw "Lost hs_join_phase in $file.new.asm"
+            }
+            if ($newAsm -match 'vicp\[0\]\[1\]\.y') {
+                throw "Constant-folded dynamic vicp index in hs_fork_phase to vicp[0][1].y in $file.new.asm"
             }
         }
         $signature = Get-ShaderSignature "$file.asm"

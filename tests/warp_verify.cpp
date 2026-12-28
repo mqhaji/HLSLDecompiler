@@ -1550,6 +1550,22 @@ static std::string GeneratePassthroughHS(const ShaderMeta& meta) {
   auto bySemIdx = [](const SigParam& a, const SigParam& b) { return a.semanticIndex < b.semanticIndex; };
   std::sort(edges.begin(), edges.end(), bySemIdx);
   std::sort(inside.begin(), inside.end(), bySemIdx);
+  auto byRegMask = [](const SigParam& a, const SigParam& b) {
+    return (a.registerIndex != b.registerIndex) ? (a.registerIndex < b.registerIndex) : (a.mask < b.mask);
+  };
+  std::sort(user.begin(), user.end(), byRegMask);
+  std::vector<bool> userIsArr(user.size(), false);
+  for (size_t i = 0; i < user.size(); ++i) {
+    bool sharesReg = false;
+    for (const auto& p : meta.patchConstants) {
+      if (p.registerIndex == user[i].registerIndex &&
+          (p.semanticName != user[i].semanticName || p.semanticIndex != user[i].semanticIndex || p.mask != user[i].mask)) {
+        sharesReg = true;
+        break;
+      }
+    }
+    userIsArr[i] = !sharesReg && (user[i].mask != 15) && ((user[i].mask & 1) != 0);
+  }
 
   std::ostringstream ss;
   ss << "struct HSCP {\n";
@@ -1568,7 +1584,7 @@ static std::string GeneratePassthroughHS(const ShaderMeta& meta) {
   if (inside.size() == 1) ss << "  float inside : SV_InsideTessFactor;\n";
   else if (inside.size() > 1) ss << "  float inside[" << inside.size() << "] : SV_InsideTessFactor;\n";
   for (size_t i = 0; i < user.size(); ++i) {
-    ss << "  " << SigTypeName(user[i]) << " u" << i << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
+    ss << "  " << SigTypeName(user[i]) << " u" << i << (userIsArr[i] ? "[1]" : "") << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
   }
   ss << "};\n";
 
@@ -1588,7 +1604,7 @@ static std::string GeneratePassthroughHS(const ShaderMeta& meta) {
     const auto& p = user[i];
     const int n = std::max(1, MaskComponentCount(p.mask));
     const std::string t = SigTypeName(p);
-    ss << "  o.u" << i << " = " << t << "(";
+    ss << "  o.u" << i << (userIsArr[i] ? "[0]" : "") << " = " << t << "(";
     for (int c = 0; c < n; ++c) {
       if (c) ss << ", ";
       if (p.componentType == D3D_REGISTER_COMPONENT_UINT32)
@@ -1624,6 +1640,22 @@ static std::string GenerateCompanionDS(const ShaderMeta& meta) {
   auto bySemIdx = [](const SigParam& a, const SigParam& b) { return a.semanticIndex < b.semanticIndex; };
   std::sort(edges.begin(), edges.end(), bySemIdx);
   std::sort(inside.begin(), inside.end(), bySemIdx);
+  auto byRegMask = [](const SigParam& a, const SigParam& b) {
+    return (a.registerIndex != b.registerIndex) ? (a.registerIndex < b.registerIndex) : (a.mask < b.mask);
+  };
+  std::sort(user.begin(), user.end(), byRegMask);
+  std::vector<bool> userIsArr(user.size(), false);
+  for (size_t i = 0; i < user.size(); ++i) {
+    bool sharesReg = false;
+    for (const auto& p : meta.patchConstants) {
+      if (p.registerIndex == user[i].registerIndex &&
+          (p.semanticName != user[i].semanticName || p.semanticIndex != user[i].semanticIndex || p.mask != user[i].mask)) {
+        sharesReg = true;
+        break;
+      }
+    }
+    userIsArr[i] = !sharesReg && (user[i].mask != 15) && ((user[i].mask & 1) != 0);
+  }
 
   const size_t patchFieldCount = edges.size() + inside.size() + user.size();
   const bool emitAllCP = (size_t(outCP) * meta.outputs.size() + patchFieldCount) <= 28;
@@ -1645,7 +1677,7 @@ static std::string GenerateCompanionDS(const ShaderMeta& meta) {
   if (inside.size() == 1) ss << "  float inside : SV_InsideTessFactor;\n";
   else if (inside.size() > 1) ss << "  float inside[" << inside.size() << "] : SV_InsideTessFactor;\n";
   for (size_t i = 0; i < user.size(); ++i) {
-    ss << "  " << SigTypeName(user[i]) << " u" << i << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
+    ss << "  " << SigTypeName(user[i]) << " u" << i << (userIsArr[i] ? "[1]" : "") << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
   }
   ss << "};\n";
 
@@ -1667,7 +1699,7 @@ static std::string GenerateCompanionDS(const ShaderMeta& meta) {
   }
   for (size_t i = 0; i < user.size(); ++i) {
     ss << "  " << SigTypeName(user[i]) << " p_u" << i << " : TEXCOORD" << tc++ << ";\n";
-    body << "  o.p_u" << i << " = patch.u" << i << ";\n";
+    body << "  o.p_u" << i << " = patch.u" << i << (userIsArr[i] ? "[0]" : "") << ";\n";
   }
   if (emitAllCP) {
     for (uint32_t c = 0; c < outCP; ++c) {
@@ -2105,7 +2137,7 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
 
   ShaderMeta origMeta, newMeta;
   ParseDisassembly(origBc, origMeta);
-  ParseReflection(origBc, origMeta, false);
+  ParseReflection(origBc, origMeta, true);
   ParseReflection(newBc, newMeta, true);
 
   if (origMeta.stage == ShaderStage::Unknown) origMeta.stage = newMeta.stage;
@@ -2132,6 +2164,7 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
   meta.tessDomain = origMeta.tessDomain;
   meta.inControlPoints = origMeta.inControlPoints ? origMeta.inControlPoints : newMeta.inControlPoints;
   meta.outControlPoints = origMeta.outControlPoints ? origMeta.outControlPoints : newMeta.outControlPoints;
+  if (!origMeta.patchConstants.empty()) meta.patchConstants = origMeta.patchConstants;
   MergeBindings(meta, origMeta);
 
   if (HasIfceChunk(origBc)) {

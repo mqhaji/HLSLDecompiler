@@ -574,6 +574,7 @@ public:
 	map<uint32_t, string> mStreamOutputAssignments;
 	bool mMultiStreamGS = false;
 	bool mIntegerICB = false;
+	set<uint32_t> mIntegerIndexableTemps;
 	bool multiThreadGroup = false;
 
 	// A one-element array starts a fresh signature register without changing interpolation.
@@ -599,6 +600,31 @@ public:
 			}
 		}
 		return separate;
+	}
+
+	static set<uint32_t> SeparatePatchConstants(const vector<InOutSignature> &userPatches, const InOutSignature *allSig, uint32_t allCount)
+	{
+		set<uint32_t> sepPC = userPatches.empty() ? set<uint32_t>() : SeparateFields(userPatches.data(), static_cast<uint32_t>(userPatches.size()));
+		for (uint32_t i = 0; i < userPatches.size(); ++i)
+		{
+			const auto &p = userPatches[i];
+			if (p.ui32Mask == 15 || !(p.ui32Mask & 1)) continue;
+			bool sharesReg = false;
+			for (uint32_t k = 0; k < allCount; ++k)
+			{
+				const auto &other = allSig[k];
+				if (other.ui32Register == p.ui32Register &&
+					(string(other.SemanticName) != string(p.SemanticName) ||
+						other.ui32SemanticIndex != p.ui32SemanticIndex ||
+						other.ui32Mask != p.ui32Mask))
+				{
+					sharesReg = true;
+					break;
+				}
+			}
+			if (!sharesReg) sepPC.insert(i);
+		}
+		return sepPC;
 	}
 
 	void WriteGeometrySignature(Shader *shader)
@@ -814,7 +840,7 @@ public:
 					pcUnpack += "  vpc" + to_string(p.ui32Register) + "." + mask + " = " + src + ";\n";
 				}
 			}
-			const auto sepPC = userPatches.empty() ? set<uint32_t>() : SeparateFields(userPatches.data(), static_cast<uint32_t>(userPatches.size()));
+			const auto sepPC = SeparatePatchConstants(userPatches, info.psPatchConstantSignatures, info.ui32NumPatchConstantSignatures);
 			for (uint32_t i = 0; i < userPatches.size(); ++i)
 			{
 				const auto &p = userPatches[i];
@@ -1090,7 +1116,7 @@ public:
 					patchPack += "  " + dst + " = o[" + to_string(p.ui32Register) + "]." + mask + ";\n";
 				}
 			}
-			const auto sepPC = userPatches.empty() ? set<uint32_t>() : SeparateFields(userPatches.data(), static_cast<uint32_t>(userPatches.size()));
+			const auto sepPC = SeparatePatchConstants(userPatches, info.psPatchConstantSignatures, info.ui32NumPatchConstantSignatures);
 			for (uint32_t i = 0; i < userPatches.size(); ++i)
 			{
 				const auto &p = userPatches[i];
@@ -2308,6 +2334,7 @@ public:
 			auto &types = uav ? mUAVType : mTextureType;
 			auto type = types.find(slot);
 			if (type == types.end() || type->second.find("StructuredBuffer<") == string::npos || integerTexture(type->second)) continue;
+			if (!shader->sInfo->aui32ResourceMap[group].count(slot)) continue;
 			if (!mWordBuffers.emplace(group, slot).second) continue;
 			ConstantBuffer *layout = nullptr;
 			GetConstantBufferFromBindingPoint(group, slot, shader->sInfo, &layout);
@@ -3201,7 +3228,10 @@ public:
 			} else if (!strncmp(c + pos, "//   struct\n", 12)) {
 				// Shader model 4 lacks a type name after the
 				// struct, so we have to invent one.
-				type_name = bind_name + string("_type");
+				string bn = bind_name;
+				size_t br = bn.find('[');
+				if (br != string::npos) bn.resize(br);
+				type_name = bn + "_type";
 			} else {
 				// Primitive type, not a structure
 				size_t start = pos + 5;
@@ -3225,10 +3255,18 @@ public:
 					}
 					element = alias;
 				}
-				mStructuredBufferTypes[bind_name] = element;
+				string bn = bind_name;
+				size_t br = bn.find('[');
+				mStructuredBufferTypes[bn] = element;
+				if (br != string::npos) mStructuredBufferTypes[bn.substr(0, br)] = element;
 				continue;
 			}
-			mStructuredBufferTypes[bind_name] = type_name;
+			{
+				string bn = bind_name;
+				size_t br = bn.find('[');
+				mStructuredBufferTypes[bn] = type_name;
+				if (br != string::npos) mStructuredBufferTypes[bn.substr(0, br)] = type_name;
+			}
 			if (!mStructuredBufferUsedNames.insert(type_name).second) {
 				// The same type name has been used previously.
 				// Assuming the contents is going to be the same
@@ -4218,6 +4256,11 @@ public:
 
 	char *fixImm(char *op, const Operand &o, bool useInt = false)
 	{
+		if (o.eType == OPERAND_TYPE_THIS_POINTER)
+		{
+			strcpy_s(op, opcodeSize, "l(0,0,0,0)");
+			return op;
+		}
 		// Check old value.
 		if (o.eType != OPERAND_TYPE_IMMEDIATE32 || strncmp(op, "l(", 2))
 			return op;
@@ -5303,6 +5346,7 @@ public:
 	{
 		wordTempTable.clear();
 		hasWordTemps = false;
+		mIntegerIndexableTemps.clear();
 		minFloatTemps.clear();
 		movcNeedsBits.assign(code.size(), false);
 		fusedCmpNext.assign(code.size(), 0);
@@ -5887,6 +5931,44 @@ public:
 				{
 					markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
 				}
+				if (isIntegerLikeOpcode(op))
+				{
+					for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
+					{
+						const Operand &src = inst.asOperands[k];
+						if (src.eType == OPERAND_TYPE_INDEXABLE_TEMP && src.iIndexDims == 2)
+							mIntegerIndexableTemps.insert(src.aui32ArraySizes[0]);
+					}
+				}
+				if (!isNonWritingOpcode(op) && inst.ui32NumOperands >= 1)
+				{
+					const uint32_t firstSrcChk = isTwoDestOpcode(op) ? 2u : 1u;
+					for (uint32_t d = 0; d < firstSrcChk && d < inst.ui32NumOperands; ++d)
+					{
+						const Operand &dst = inst.asOperands[d];
+						if (dst.eType != OPERAND_TYPE_INDEXABLE_TEMP || dst.iIndexDims != 2) continue;
+						const uint32_t xSlot = dst.aui32ArraySizes[0];
+						if (isAlwaysRawOpcode(op))
+							mIntegerIndexableTemps.insert(xSlot);
+						else if (op == OPCODE_MOV && !inst.bSaturate && inst.ui32NumOperands >= 2)
+						{
+							const Operand &src = inst.asOperands[1];
+							const uint8_t dm = destLaneMask(dst);
+							if (hasSubnormalLiteral(src) || src.eType == OPERAND_TYPE_THIS_POINTER ||
+								(src.eType == OPERAND_TYPE_TEMP && src.ui32RegisterNumber < rawMask.size() &&
+									(srcLaneMask(src, dm) & rawMask[src.ui32RegisterNumber]) != 0) ||
+								(src.eType != OPERAND_TYPE_INDEXABLE_TEMP && operandMayBeRaw(shader, src, dm, rawMask, intCbufferSlots)))
+							{
+								mIntegerIndexableTemps.insert(xSlot);
+							}
+						}
+						else if (op == OPCODE_MOVC && !inst.bSaturate && inst.ui32NumOperands >= 4 &&
+							(hasSubnormalLiteral(inst.asOperands[2]) || hasSubnormalLiteral(inst.asOperands[3])))
+						{
+							mIntegerIndexableTemps.insert(xSlot);
+						}
+					}
+				}
 				// Hull shader instance/control-point IDs are small integers (and compile-time constants inside [unroll]
 				// fork/join loops). Keep temps holding them (or feeding HS dynamic array indices) in uint temps so FXC
 				// cannot constant-fold them as subnormal floats to 0.
@@ -5907,17 +5989,31 @@ public:
 							}
 						}
 					}
-					if (!isNonWritingOpcode(op) && inst.ui32NumOperands >= 2 && inst.asOperands[0].eType == OPERAND_TYPE_TEMP)
+					if (!isNonWritingOpcode(op) && inst.ui32NumOperands >= 2)
 					{
-						for (uint32_t k = 1; k < inst.ui32NumOperands; ++k)
+						const uint32_t firstSrcHs = isTwoDestOpcode(op) ? 2u : 1u;
+						bool isIdOrRaw = isAlwaysRawOpcode(op);
+						if (!isIdOrRaw)
 						{
-							const OPERAND_TYPE st = inst.asOperands[k].eType;
-							if (st == OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID ||
-								st == OPERAND_TYPE_INPUT_FORK_INSTANCE_ID ||
-								st == OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID)
+							for (uint32_t k = firstSrcHs; k < inst.ui32NumOperands; ++k)
 							{
-								markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
-								break;
+								const OPERAND_TYPE st = inst.asOperands[k].eType;
+								if (st == OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID ||
+									st == OPERAND_TYPE_INPUT_FORK_INSTANCE_ID ||
+									st == OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID)
+								{
+									isIdOrRaw = true;
+									break;
+								}
+							}
+						}
+						if (isIdOrRaw)
+						{
+							for (uint32_t d = 0; d < firstSrcHs && d < inst.ui32NumOperands; ++d)
+							{
+								const Operand &dst = inst.asOperands[d];
+								if (dst.eType == OPERAND_TYPE_TEMP && dst.ui32RegisterNumber < numTemps)
+									markWordTemp(dst.ui32RegisterNumber, destLaneMask(dst));
 							}
 						}
 					}
@@ -6370,15 +6466,127 @@ public:
 		return line;
 	}
 
+	bool lineReferencesIntegerIndexableTemp(const char *line) const
+	{
+		for (const char *p = line; *p; ++p)
+		{
+			if (*p != 'x' || !isdigit((unsigned char)p[1])) continue;
+			if (p != line && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')) continue;
+			size_t len = 0;
+			unsigned slot = parseRegNumber(p + 1, &len);
+			if (mIntegerIndexableTemps.count(slot) && p[1 + len] == '[') return true;
+			p += len;
+		}
+		return false;
+	}
+
+	string FormatIntegerIndexableTemps(const char *rawLine) const
+	{
+		string line(rawLine);
+		size_t first = line.find_first_not_of(" \t");
+		size_t assignment = string::npos;
+		size_t width = 0;
+		for (size_t i = 0; (i = line.find('x', i)) != string::npos; ++i)
+		{
+			if (i + 1 >= line.size() || !isdigit((unsigned char)line[i + 1])) continue;
+			if (i && (isalnum((unsigned char)line[i - 1]) || line[i - 1] == '_' || line[i - 1] == '.')) continue;
+			size_t digits = 0;
+			unsigned slot = parseRegNumber(line.c_str() + i + 1, &digits);
+			if (!mIntegerIndexableTemps.count(slot)) continue;
+			size_t open = i + 1 + digits;
+			if (open >= line.size() || line[open] != '[') continue;
+			int depth = 0;
+			size_t close = string::npos;
+			for (size_t k = open; k < line.size(); ++k)
+			{
+				if (line[k] == '[') ++depth;
+				else if (line[k] == ']' && --depth == 0) { close = k; break; }
+			}
+			if (close == string::npos || close + 1 >= line.size() || line[close + 1] != '.') continue;
+			size_t swStart = close + 2;
+			size_t end = line.find_first_not_of("xyzw", swStart);
+			if (end == string::npos) end = line.size();
+			const size_t swLen = end - swStart;
+			if (swLen == 0 || swLen > 4) continue;
+			if (i == first && line.compare(end, 3, " = ") == 0)
+			{
+				assignment = end + 3;
+				width = swLen;
+				i = end - 1;
+				continue;
+			}
+			if (end < line.size() && line[end] == ')' && i >= 6 && line.compare(i - 6, 6, "asint(") == 0)
+			{
+				i = end;
+				continue;
+			}
+			if (end < line.size() && line[end] == ')' && i >= 7 && line.compare(i - 7, 7, "asuint(") == 0)
+			{
+				line.erase(end, 1);
+				line.erase(i - 7, 7);
+				i = end - 8;
+				continue;
+			}
+			line.insert(end, ")");
+			line.insert(i, "asfloat(");
+			i = end + 8;
+		}
+		if (assignment != string::npos)
+		{
+			size_t end = line.rfind(';');
+			if (end == string::npos) throw runtime_error("Incomplete indexable temp assignment");
+			string value = line.substr(assignment, end - assignment);
+			string suffix = width == 1 ? "" : to_string(width);
+			bool isPlainReg = false;
+			if (value.size() >= 3 && value[0] == 'r' && isdigit((unsigned char)value[1]))
+			{
+				size_t rd = 0;
+				parseRegNumber(value.c_str() + 1, &rd);
+				size_t dot = 1 + rd;
+				if (dot < value.size() && value[dot] == '.')
+				{
+					size_t rswLen = value.size() - dot - 1;
+					if (rswLen == width && strspn(value.c_str() + dot + 1, "xyzw") == rswLen)
+						isPlainReg = true;
+				}
+			}
+			if (value.compare(0, 12, "asfloatbits(") == 0 && ClosingParen(value, 11) == value.size() - 1)
+				value = "(uint" + suffix + ")" + value.substr(11);
+			else if (value.compare(0, 12, "asfloat(cmp(") == 0 && value.back() == ')')
+				value = value.substr(8, value.size() - 9);
+			else if (value.compare(0, 8, "asfloat(") == 0 && ClosingParen(value, 7) == value.size() - 1)
+				value = "asuint(" + value.substr(8);
+			else if (isPlainReg)
+				value = "asuint(" + value + ")";
+			else
+				value = "asuint((float" + suffix + ")(" + value + "))";
+			line.replace(assignment, end - assignment, value);
+		}
+		else
+		{
+			size_t eq = line.find(" = asfloat(x");
+			size_t semi = line.rfind(';');
+			if (eq != string::npos && semi != string::npos && ClosingParen(line, eq + 10) == semi - 1)
+				line.replace(eq + 3, 8, "asfloatbits(");
+		}
+		return line;
+	}
+
 	// General output routine while decoding shader, to automatically apply indenting to HLSL code.
 	// When we see a '{' or '}' we'll increase or decrease the indent.
 	void appendOutput(const char* line)
 	{
 		string formatted;
+		string formatted2;
+		if (!mIntegerIndexableTemps.empty() && lineReferencesIntegerIndexableTemp(line))
+		{
+			formatted = FormatIntegerIndexableTemps(line);
+			line = formatted.c_str();
+		}
 		if (hasWordTemps && lineReferencesWordTemp(line))
 		{
-			formatted = FormatWordTemps(line);
-			line = formatted.c_str();
+			formatted2 = FormatWordTemps(line);
+			line = formatted2.c_str();
 		}
 		if (preciseInstruction && strlen(line) > 2 && (line[2] == 'r' || line[2] == 'o' || line[2] == 'x'))
 		{
@@ -7587,10 +7795,12 @@ public:
 				int numIndex = 0;
 				char varName[opcodeSize];
 				sscanf_s(op1, "%[^[][%d]", varName, opcodeSize, &numIndex);
-				if (shader->eShaderType == GEOMETRY_SHADER || NeedsArrayInitializer(*instructions, atoi(varName + 1)))
-					sprintf(buffer, "%sfloat4 %s[%d] = (float4[%d])0;\n", mHasSubroutines ? "static " : "  ", varName, numIndex, numIndex);
+				const uint32_t xSlot = static_cast<uint32_t>(atoi(varName + 1));
+				const char *elemType = mIntegerIndexableTemps.count(xSlot) ? "uint4" : "float4";
+				if (shader->eShaderType == GEOMETRY_SHADER || NeedsArrayInitializer(*instructions, xSlot))
+					sprintf(buffer, "%s%s %s[%d] = (%s[%d])0;\n", mHasSubroutines ? "static " : "  ", elemType, varName, numIndex, elemType, numIndex);
 				else
-					sprintf(buffer, "%sfloat4 %s[%d];\n", mHasSubroutines ? "static " : "  ", varName, numIndex);
+					sprintf(buffer, "%s%s %s[%d];\n", mHasSubroutines ? "static " : "  ", elemType, varName, numIndex);
 				if (mHasSubroutines)
 				{
 					const size_t len = strlen(buffer);
@@ -7792,7 +8002,8 @@ public:
 						{
 							const Operand &dst = instr->asOperands[0];
 							const uint8_t dmask = destLaneMask(dst);
-							if (dst.eType == OPERAND_TYPE_TEMP && (wordLaneMask(dst.ui32RegisterNumber) & dmask) == dmask)
+							if ((dst.eType == OPERAND_TYPE_TEMP && (wordLaneMask(dst.ui32RegisterNumber) & dmask) == dmask) ||
+								(dst.eType == OPERAND_TYPE_INDEXABLE_TEMP && dst.iIndexDims == 2 && mIntegerIndexableTemps.count(dst.aui32ArraySizes[0])))
 							{
 								applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
 								sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), convertToUInt(op2));
@@ -8533,7 +8744,7 @@ public:
 								target += ".f" + to_string(wordIdx);
 								signedValue = mSignedAtomicTGSMWordOffsets[static_cast<uint32_t>(slot)].count(wordIdx) != 0;
 							}
-							else if (shared || type.find("<" + name + "_t>") != string::npos)
+							else if (shared || type.find("<" + name.substr(0, name.find('[')) + "_t>") != string::npos)
 								target += ".val[(" + offset + ") >> 2]";
 							else if (integerTexture(type))
 							{
@@ -9014,7 +9225,7 @@ public:
 							strcpy_s(op13, op3);
 							applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
 							applySwizzle(op2, fixImm(op13, instr->asOperands[2]));
-							if (!hasWordTemps && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
+							if (!hasWordTemps && mIntegerIndexableTemps.empty() && !strcmp(op3, op13) && swizCount(op1) == swizCount(op2))
 							{
 								sprintf(buffer, "  sincos(%s, %s, %s);\n", ci(op3).c_str(), writeTarget(op1), writeTarget(op2));
 								appendOutput(buffer);
