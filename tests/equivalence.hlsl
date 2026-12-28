@@ -1239,4 +1239,54 @@ void eq_asm_edge_ops_template(uint3 tid : SV_DispatchThreadID)
 {
     aeOut[0] = ae0 ^ ae1 ^ ae2 ^ uint4(tid.x, (uint)aeD0.x, (uint)aeD1.x, 0u);
 }
+
+#elif defined(EQ_PS_INTERFACE)
+Texture2D<float4> ifaceTexA : register(t0);
+Texture2D<float4> ifaceTexB : register(t1);
+SamplerState ifaceSamp : register(s0);
+
+interface ILight
+{
+    float4 Shade(float4 base, float2 uv);
+    float Bias();
+};
+
+class CAdd : ILight
+{
+    float4 offset;
+    float biasVal;
+    float4 Shade(float4 base, float2 uv)
+    {
+        return base + offset + ifaceTexA.Sample(ifaceSamp, uv);
+    }
+    float Bias() { return biasVal; }
+};
+
+class CMul : ILight
+{
+    float4 scale;
+    float4 Shade(float4 base, float2 uv)
+    {
+        return base * scale + ifaceTexB.Sample(ifaceSamp, uv);
+    }
+    float Bias() { return scale.w; }
+};
+
+ILight gLight;
+ILight gLights[2];
+
+cbuffer IfaceCB : register(b0)
+{
+    CAdd gAddInst;
+    CMul gMulInst;
+    uint gIfaceIdx;
+};
+
+float4 eq_ps_interface(float4 col : COLOR0, float2 uv : TEXCOORD0) : SV_Target0
+{
+    float4 a = gLight.Shade(col, uv);
+    float b = gLight.Bias();
+    float4 c = gLights[gIfaceIdx & 1u].Shade(a, uv);
+    return c + b;
+}
 #endif

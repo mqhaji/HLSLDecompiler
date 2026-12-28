@@ -420,10 +420,12 @@ static const uint16_t* ReadClassType(const uint32_t* pui32FirstInterfaceToken, c
 
 static const uint16_t* ReadClassInstance(const uint32_t* pui32FirstInterfaceToken, const uint16_t* pui16Tokens, ClassInstance* psClassInstance)
 {
-    uint32_t ui32NameOffset = *pui16Tokens++ << 16;
-    ui32NameOffset |= *pui16Tokens++;
+    const uint32_t* pui32Tokens = (const uint32_t*)pui16Tokens;
+    uint32_t ui32NameOffset = *pui32Tokens;
+    pui16Tokens += 2;
 
     psClassInstance->ui16ID = *pui16Tokens++;
+    pui16Tokens++; // Reserved / flag uint16_t in DXBC IFCE ClassInstance record (16 bytes total)
     psClassInstance->ui16ConstBuf = *pui16Tokens++;
     psClassInstance->ui16ConstBufOffset = *pui16Tokens++;
     psClassInstance->ui16Texture = *pui16Tokens++;

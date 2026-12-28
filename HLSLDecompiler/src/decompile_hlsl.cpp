@@ -192,6 +192,12 @@ public:
 	string mHullPatchFuncFooter;
 	bool mHasSubroutines = false;
 	bool mInSubroutine = false;
+	bool mHasInterfaces = false;
+	bool mInFuncBody = false;
+	bool mMainClosed = false;
+	uint32_t mCurrentFbId = 0;
+	map<uint32_t, string> mFuncBodyCode;
+	map<uint32_t, int> mFuncBodyMaxThisCb;
 	size_t mSubroutineDeclBackOffset = 0;
 	set<pair<ResourceGroup, uint32_t>> mWordBuffers;
 	string mRuntimeInput;
@@ -1166,7 +1172,7 @@ public:
 		{
 			set<uint32_t> labelIds;
 			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
-				if (inst.eOpcode == OPCODE_LABEL && inst.ui32NumOperands >= 1)
+				if (inst.eOpcode == OPCODE_LABEL && inst.ui32NumOperands >= 1 && inst.asOperands[0].eType == OPERAND_TYPE_LABEL)
 					labelIds.insert(inst.asOperands[0].ui32RegisterNumber);
 			for (uint32_t id : labelIds)
 				subForwardDecls += "void _sub_l" + to_string(id) + "();\n";
@@ -2541,6 +2547,38 @@ public:
 		}
 		string address = source.substr(open + 1, close - open - 1);
 		string mask = source.substr(close + 2);
+		if (source.compare(0, 3, "cb[") == 0)
+		{
+			size_t split = address.find("][");
+			if (split == string::npos)
+			{
+				logDecompileError("Invalid dynamic interface constant buffer operand: " + source);
+				return;
+			}
+			string offExpr = address.substr(split + 2);
+			int offset = 0;
+			string idx;
+			char regAndSwiz[opcodeSize];
+			if (sscanf_s(offExpr.c_str(), "%d", &offset) == 1)
+			{
+				idx = to_string(offset);
+			}
+			else if (sscanf_s(offExpr.c_str(), "%[^+]+%d", regAndSwiz, UCOUNTOF(regAndSwiz), &offset) >= 1)
+			{
+				idx = "asint(" + string(regAndSwiz) + ")" + (offset ? " + " + to_string(offset) : "");
+			}
+			else
+			{
+				logDecompileError("Invalid dynamic interface constant buffer offset: " + source);
+				return;
+			}
+			if (mInFuncBody)
+				mFuncBodyMaxThisCb[mCurrentFbId] = max(mFuncBodyMaxThisCb[mCurrentFbId], offset + 1);
+			string value = "_this_cb[" + idx + "]." + mask;
+			if (value.size() >= opcodeSize) throw runtime_error("Cbuffer expression too long");
+			strcpy_s(operand, opcodeSize, value.c_str());
+			return;
+		}
 		int slot = -1;
 		if (source[0] != 'i' && (sscanf_s(operand, "cb%d", &slot) != 1 || slot < 0 || slot > 15))
 		{
@@ -5383,10 +5421,13 @@ public:
 		}
 
 		// Build CFG successor list.
+		auto labelKey = [](const Operand &op) -> uint32_t {
+			return (op.eType == OPERAND_TYPE_FUNCTION_BODY ? 0x80000000u : 0u) | op.ui32RegisterNumber;
+		};
 		unordered_map<uint32_t, size_t> labelIndex;
 		for (size_t i = 0; i < n; ++i)
 			if (code[i].eOpcode == OPCODE_LABEL && code[i].ui32NumOperands >= 1)
-				labelIndex[code[i].asOperands[0].ui32RegisterNumber] = i;
+				labelIndex[labelKey(code[i].asOperands[0])] = i;
 		vector<vector<size_t>> succ(n);
 		for (size_t i = 0; i < n; ++i)
 		{
@@ -5442,8 +5483,27 @@ public:
 			else if (op == OPCODE_CALL || op == OPCODE_CALLC)
 			{
 				const Operand &lblOp = code[i].asOperands[op == OPCODE_CALLC ? 1 : 0];
-				auto lit = labelIndex.find(lblOp.ui32RegisterNumber);
+				auto lit = labelIndex.find(labelKey(lblOp));
 				if (lit != labelIndex.end()) succ[i].push_back(lit->second);
+				if (next < n) succ[i].push_back(next);
+			}
+			else if (op == OPCODE_INTERFACE_CALL && code[i].ui32NumOperands >= 1)
+			{
+				const uint32_t fpId = code[i].asOperands[0].aui32ArraySizes[0];
+				const uint32_t methodIdx = code[i].ui32FuncIndexWithinInterface;
+				auto fpIt = shader->funcPointer.find(static_cast<int>(fpId));
+				if (fpIt != shader->funcPointer.end())
+				{
+					for (const auto &ftEntry : fpIt->second.aui32FuncTables)
+					{
+						auto ftIt = shader->funcTable.find(static_cast<int>(ftEntry.second));
+						if (ftIt == shader->funcTable.end()) continue;
+						auto fbIt = ftIt->second.aui32FuncBodies.find(static_cast<int>(methodIdx));
+						if (fbIt == ftIt->second.aui32FuncBodies.end()) continue;
+						auto lit = labelIndex.find(0x80000000u | fbIt->second);
+						if (lit != labelIndex.end()) succ[i].push_back(lit->second);
+					}
+				}
 				if (next < n) succ[i].push_back(next);
 			}
 			else if (op == OPCODE_RET)
@@ -5724,9 +5784,10 @@ public:
 				{
 					markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
 				}
-				// Keep subnormal integer literals in uint temps so FXC cannot flush them to zero.
+				// Keep subnormal integer literals and interface this-pointer loads in uint temps so FXC cannot flush them.
 				if (op == OPCODE_MOV && !inst.bSaturate && inst.ui32NumOperands >= 2 &&
-					inst.asOperands[0].eType == OPERAND_TYPE_TEMP && hasSubnormalLiteral(inst.asOperands[1]))
+					inst.asOperands[0].eType == OPERAND_TYPE_TEMP &&
+					(hasSubnormalLiteral(inst.asOperands[1]) || inst.asOperands[1].eType == OPERAND_TYPE_THIS_POINTER))
 				{
 					markWordTemp(inst.asOperands[0].ui32RegisterNumber, destLaneMask(inst.asOperands[0]));
 				}
@@ -5735,12 +5796,40 @@ public:
 					if (op == OPCODE_CALL || op == OPCODE_CALLC)
 					{
 						const Operand &lblOp = inst.asOperands[op == OPCODE_CALLC ? 1 : 0];
-						auto &entry = labelEntryRaw[lblOp.ui32RegisterNumber];
+						auto &entry = labelEntryRaw[labelKey(lblOp)];
 						if (entry.empty()) entry.assign(numTemps, 0);
 						for (uint32_t r = 0; r < numTemps; ++r)
 						{
 							const uint8_t next = static_cast<uint8_t>(entry[r] | rawMask[r]);
 							if (next != entry[r]) { entry[r] = next; rawChanged = true; }
+							const uint8_t m = stride ? static_cast<uint8_t>(rawMask[r] & liveBefore[i * stride + r]) : rawMask[r];
+							if (m) markWordTemp(r, m);
+						}
+					}
+					else if (op == OPCODE_INTERFACE_CALL && inst.ui32NumOperands >= 1)
+					{
+						const uint32_t fpId = inst.asOperands[0].aui32ArraySizes[0];
+						const uint32_t methodIdx = inst.ui32FuncIndexWithinInterface;
+						auto fpIt = shader->funcPointer.find(static_cast<int>(fpId));
+						if (fpIt != shader->funcPointer.end())
+						{
+							for (const auto &ftEntry : fpIt->second.aui32FuncTables)
+							{
+								auto ftIt = shader->funcTable.find(static_cast<int>(ftEntry.second));
+								if (ftIt == shader->funcTable.end()) continue;
+								auto fbIt = ftIt->second.aui32FuncBodies.find(static_cast<int>(methodIdx));
+								if (fbIt == ftIt->second.aui32FuncBodies.end()) continue;
+								auto &entry = labelEntryRaw[0x80000000u | fbIt->second];
+								if (entry.empty()) entry.assign(numTemps, 0);
+								for (uint32_t r = 0; r < numTemps; ++r)
+								{
+									const uint8_t next = static_cast<uint8_t>(entry[r] | rawMask[r]);
+									if (next != entry[r]) { entry[r] = next; rawChanged = true; }
+								}
+							}
+						}
+						for (uint32_t r = 0; r < numTemps; ++r)
+						{
 							const uint8_t m = stride ? static_cast<uint8_t>(rawMask[r] & liveBefore[i * stride + r]) : rawMask[r];
 							if (m) markWordTemp(r, m);
 						}
@@ -5755,7 +5844,7 @@ public:
 					}
 					else if (op == OPCODE_LABEL && inst.ui32NumOperands >= 1)
 					{
-						auto it = labelEntryRaw.find(inst.asOperands[0].ui32RegisterNumber);
+						auto it = labelEntryRaw.find(labelKey(inst.asOperands[0]));
 						if (it != labelEntryRaw.end()) rawMask = it->second;
 						else rawMask.assign(numTemps, 0);
 						continue;
@@ -6281,14 +6370,21 @@ public:
 
 		if (close && (!open || strchr(line, '}') < strchr(line, '{')))
 			nestCount--;
-		for (int i = 0; i < nestCount; i++)
+		if (mInFuncBody)
 		{
-			mOutput.insert(mOutput.end(), indent, indent + strlen(indent));
+			string &fb = mFuncBodyCode[mCurrentFbId];
+			for (int i = 0; i < nestCount; i++)
+				fb += indent;
+			fb += line;
+		}
+		else
+		{
+			for (int i = 0; i < nestCount; i++)
+				mOutput.insert(mOutput.end(), indent, indent + strlen(indent));
+			mOutput.insert(mOutput.end(), line, line + strlen(line));
 		}
 		if (open && (!close || strchr(line, '}') < strchr(line, '{')))
 			nestCount++;
-
-		mOutput.insert(mOutput.end(), line, line + strlen(line));
 	}
 
 	// For StructuredBuffers, where the swizzle is really an offset modifier
@@ -6908,7 +7004,10 @@ public:
 					}
 					icb += mHasSubroutines ? "};\n" : "  };\n";
 					if (mHasSubroutines)
+					{
 						mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), icb.begin(), icb.end());
+						mCodeStartPos += icb.size();
+					}
 					else
 						mOutput.insert(mOutput.end(), icb.begin(), icb.end());
 					break;
@@ -7462,7 +7561,11 @@ public:
 				else
 					sprintf(buffer, "%sfloat4 %s[%d];\n", mHasSubroutines ? "static " : "  ", varName, numIndex);
 				if (mHasSubroutines)
-					mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), buffer, buffer + strlen(buffer));
+				{
+					const size_t len = strlen(buffer);
+					mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), buffer, buffer + len);
+					mCodeStartPos += len;
+				}
 				else
 					mOutput.insert(mOutput.end(), buffer, buffer + strlen(buffer));
 			}
@@ -7518,7 +7621,10 @@ public:
 				if (!words.empty()) declarations += prefix + "uint4 " + words + ";\n";
 				declarations += "\n";
 				if (mHasSubroutines)
+				{
 					mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), declarations.begin(), declarations.end());
+					mCodeStartPos += declarations.size();
+				}
 				else
 					mOutput.insert(mOutput.end(), declarations.begin(), declarations.end());
 			}
@@ -7555,6 +7661,7 @@ public:
 					strcmp(statement, "dcl_function_body") &&
 					strcmp(statement, "dcl_function_table") &&
 					strcmp(statement, "dcl_interface") &&
+					strcmp(statement, "dcl_interface_dynamicindexed") &&
 					!((shader->eShaderType == DOMAIN_SHADER || isHull) && !strcmp(statement, "dcl_input")))
 				{
 					// Other declarations, unforeseen.
@@ -7637,6 +7744,13 @@ public:
 
 					case OPCODE_MOV:
 						remapTarget(op1);
+						if (instr->ui32NumOperands >= 2 && instr->asOperands[1].eType == OPERAND_TYPE_THIS_POINTER)
+						{
+							sprintf(buffer, "  %s = 0;\n", writeTarget(op1));
+							appendOutput(buffer);
+							removeBoolean(op1);
+							break;
+						}
 						if (!instr->bSaturate && hasSubnormalLiteral(instr->asOperands[1]))
 						{
 							const Operand &dst = instr->asOperands[0];
@@ -10039,9 +10153,36 @@ public:
 						break;
 
 					case OPCODE_LABEL:
-						appendOutput("}\n\n");
-						mInSubroutine = true;
-						appendOutput(("void _sub_l" + to_string(instr->asOperands[0].ui32RegisterNumber) + "()\n{\n").c_str());
+						if (instr->ui32NumOperands >= 1 && instr->asOperands[0].eType == OPERAND_TYPE_FUNCTION_BODY)
+						{
+							if (!mInFuncBody && !mInSubroutine)
+							{
+								const char *closeMain = "}\n";
+								mOutput.insert(mOutput.end(), closeMain, closeMain + 2);
+								mMainClosed = true;
+							}
+							mInFuncBody = true;
+							mInSubroutine = true;
+							mCurrentFbId = instr->asOperands[0].ui32RegisterNumber;
+							mFuncBodyCode[mCurrentFbId].clear();
+						}
+						else
+						{
+							if (mInFuncBody)
+							{
+								mInFuncBody = false;
+								mOutput.push_back('\n');
+							}
+							else
+							{
+								const char *closeSub = "}\n\n";
+								mOutput.insert(mOutput.end(), closeSub, closeSub + 3);
+							}
+							mInSubroutine = true;
+							mMainClosed = false;
+							const string hdr = "void _sub_l" + to_string(instr->asOperands[0].ui32RegisterNumber) + "()\n{\n";
+							mOutput.insert(mOutput.end(), hdr.begin(), hdr.end());
+						}
 						break;
 
 					case OPCODE_CALL:
@@ -10068,8 +10209,39 @@ public:
 					}
 
 					case OPCODE_INTERFACE_CALL:
-						appendOutput(("  /* fcall " + string(op1) + " */\n").c_str());
+					{
+						const uint32_t fpId = instr->asOperands[0].aui32ArraySizes[0];
+						const uint32_t methodIdx = instr->ui32FuncIndexWithinInterface;
+						auto fpIt = shader->funcPointer.find(static_cast<int>(fpId));
+						const uint32_t arrSize = (fpIt != shader->funcPointer.end()) ? fpIt->second.ui32ArraySize : 1u;
+						if (arrSize <= 1u)
+						{
+							appendOutput(("  fp" + to_string(fpId) + ".m" + to_string(methodIdx) + "();\n").c_str());
+						}
+						else
+						{
+							string src = op1;
+							size_t open = src.find('[');
+							size_t close = src.find(']', open == string::npos ? 0 : open + 1);
+							string idxExpr = "0";
+							if (open != string::npos && close != string::npos && close > open + 1)
+							{
+								string inner = src.substr(open + 1, close - open - 1);
+								int offset = 0;
+								char regAndSwiz[opcodeSize];
+								if (sscanf_s(inner.c_str(), "%d", &offset) == 1)
+								{
+									idxExpr = to_string(offset);
+								}
+								else if (sscanf_s(inner.c_str(), "%[^+]+%d", regAndSwiz, UCOUNTOF(regAndSwiz), &offset) >= 1)
+								{
+									idxExpr = ci("asint(" + string(regAndSwiz) + ")") + (offset ? " + " + to_string(offset) : "");
+								}
+							}
+							appendOutput(("  fp" + to_string(fpId) + "[" + idxExpr + "].m" + to_string(methodIdx) + "();\n").c_str());
+						}
 						break;
+					}
 
 					case OPCODE_RET:
 						if (mInHullPatchFunc)
@@ -10193,6 +10365,74 @@ public:
 			appendOutput(mHullPatchFuncFooter.c_str());
 		}
 
+		if (mHasInterfaces)
+		{
+			mInFuncBody = false;
+			string ifaceDecls;
+			for (const auto &fpEntry : shader->funcPointer)
+			{
+				const int fpId = fpEntry.first;
+				const auto &fp = fpEntry.second;
+				ifaceDecls += "interface IFp" + to_string(fpId) + "\n{\n";
+				for (uint32_t m = 0; m < fp.ui32NumBodiesPerTable; ++m)
+					ifaceDecls += "  void m" + to_string(m) + "();\n";
+				ifaceDecls += "};\n\n";
+			}
+			for (const auto &fpEntry : shader->funcPointer)
+			{
+				const int fpId = fpEntry.first;
+				const auto &fp = fpEntry.second;
+				for (const auto &ftPair : fp.aui32FuncTables)
+				{
+					const uint32_t ftId = ftPair.second;
+					int stride = 0;
+					if (shader->sInfo && shader->sInfo->psClassTypes)
+					{
+						auto tIt = shader->sInfo->aui32TableIDToTypeID.find(ftId);
+						if (tIt != shader->sInfo->aui32TableIDToTypeID.end() && tIt->second < shader->sInfo->ui32NumClassTypes)
+							stride = max(stride, static_cast<int>(shader->sInfo->psClassTypes[tIt->second].ui16ConstBufStride));
+					}
+					auto ftIt = shader->funcTable.find(static_cast<int>(ftId));
+					if (ftIt != shader->funcTable.end())
+					{
+						for (const auto &fbPair : ftIt->second.aui32FuncBodies)
+							stride = max(stride, mFuncBodyMaxThisCb[fbPair.second]);
+					}
+					ifaceDecls += "class CFt" + to_string(ftId) + " : IFp" + to_string(fpId) + "\n{\n";
+					if (stride > 0)
+						ifaceDecls += "  float4 _this_cb[" + to_string(stride) + "];\n";
+					for (uint32_t m = 0; m < fp.ui32NumBodiesPerTable; ++m)
+					{
+						ifaceDecls += "  void m" + to_string(m) + "()\n  {\n";
+						if (ftIt != shader->funcTable.end())
+						{
+							auto fbIt = ftIt->second.aui32FuncBodies.find(static_cast<int>(m));
+							if (fbIt != ftIt->second.aui32FuncBodies.end())
+							{
+								auto codeIt = mFuncBodyCode.find(fbIt->second);
+								if (codeIt != mFuncBodyCode.end())
+									ifaceDecls += codeIt->second;
+							}
+						}
+						ifaceDecls += "  }\n";
+					}
+					ifaceDecls += "};\n\n";
+				}
+			}
+			for (const auto &fpEntry : shader->funcPointer)
+			{
+				const int fpId = fpEntry.first;
+				const auto &fp = fpEntry.second;
+				ifaceDecls += "IFp" + to_string(fpId) + " fp" + to_string(fpId);
+				if (fp.ui32ArraySize > 1u)
+					ifaceDecls += "[" + to_string(fp.ui32ArraySize) + "]";
+				ifaceDecls += ";\n";
+			}
+			ifaceDecls += "\n";
+			mOutput.insert(mOutput.begin() + (mCodeStartPos - mSubroutineDeclBackOffset), ifaceDecls.begin(), ifaceDecls.end());
+			mCodeStartPos += ifaceDecls.size();
+		}
+
 		// Moved this out of Opcode_ret, because it's possible to have more than one ret
 		// in a shader.  This is the last of a given shader, which seems more correct.
 		// This fixes the double injection of "injectedScreenPos : SV_Position"
@@ -10301,6 +10541,9 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		{
 			if (shader->asPhase[MAIN_PHASE].ppsInst[0].empty())
 				throw runtime_error("No instructions in the main shader phase");
+			d.mHasInterfaces = !shader->funcPointer.empty();
+			if (d.mHasInterfaces)
+				d.mHasSubroutines = true;
 			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 				if (inst.eOpcode == OPCODE_LABEL) { d.mHasSubroutines = true; break; }
 		}
@@ -10335,7 +10578,7 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 			d.ParseCodeOnlyShaderType(shader, params.decompiled, params.decompiledSize);
 			d.WriteZeroOutputSignature(params.decompiled, params.decompiledSize);
 		}
-		d.mOutput.push_back('}');
+		if (!d.mMainClosed) d.mOutput.push_back('}');
 
 		shaderModel = d.mShaderType;
 		errorOccurred = d.mErrorOccurred;

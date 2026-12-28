@@ -536,6 +536,7 @@ const uint32_t* DecodeDeclaration(Shader* psShader, const uint32_t* pui32Token, 
             psDecl->value.interface.ui32ArraySize = arrayLen;
 
             psShader->funcPointer[interfaceID].ui32NumBodiesPerTable = psDecl->ui32TableLength;
+            psShader->funcPointer[interfaceID].ui32ArraySize = arrayLen ? arrayLen : 1;
 
             for(;func < numClassesImplementingThisInterface; ++func)
             {

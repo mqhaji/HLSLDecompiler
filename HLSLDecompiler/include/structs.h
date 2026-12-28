@@ -192,7 +192,8 @@ struct Shader
 
     struct FuncPointer {
         std::map<int, uint32_t> aui32FuncTables;
-        uint32_t ui32NumBodiesPerTable;
+        uint32_t ui32NumBodiesPerTable = 0;
+        uint32_t ui32ArraySize = 1;
     };
 	std::map<int, FuncPointer> funcPointer;
 
