@@ -18,6 +18,7 @@
 // All sscanf that did not use %s or %c were switched to sscanf_s to avoid warnings.
 
 #include <map>
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -179,6 +180,10 @@ public:
 	map<uint32_t, set<uint32_t>> mSignedAtomicWordOffsets;
 	map<uint32_t, set<uint32_t>> mUnsignedAtomicWordOffsets;
 	set<uint32_t> mPerFieldWordUAVs;
+	map<uint32_t, set<uint32_t>> mSignedAtomicTGSMWordOffsets;
+	map<uint32_t, set<uint32_t>> mUnsignedAtomicTGSMWordOffsets;
+	set<uint32_t> mPerFieldWordTGSM;
+	map<const Instruction*, uint32_t> mResolvedAtomicByteOff;
 	bool mInHullPatchFunc = false;
 	bool mHullHasCtrlPhase = false;
 	bool mHullPhaseInstanced = false;
@@ -1991,11 +1996,59 @@ public:
 			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 				allInsts.push_back(&inst);
 		}
+		set<uint32_t> rawTgsmSlots;
+		const auto &globalDecls = shader->asPhase[shader->eShaderType == HULL_SHADER ? HS_GLOBAL_DECL : MAIN_PHASE].ppsDecl[0];
+		for (const Declaration &decl : globalDecls)
+		{
+			if (decl.eOpcode == OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW && decl.ui32NumOperands >= 1)
+				rawTgsmSlots.insert(decl.asOperands[0].ui32RegisterNumber);
+		}
+		map<uint32_t, array<int64_t, 4>> knownImm;
+		auto clearKnownLanes = [&](const Operand &dst) {
+			if (dst.eType != OPERAND_TYPE_TEMP) return;
+			auto it = knownImm.find(dst.ui32RegisterNumber);
+			if (it == knownImm.end()) return;
+			const uint8_t m = destLaneMask(dst);
+			for (int b = 0; b < 4; ++b)
+				if (m & (1u << b)) it->second[b] = -1;
+		};
+		auto resolveAtomicByteOff = [&](const Operand &addr, bool isRaw) -> int64_t {
+			if (addr.eType == OPERAND_TYPE_IMMEDIATE32)
+			{
+				const int lane = (isRaw || addr.iNumComponents == 1) ? 0 : 1;
+				uint32_t bits = 0;
+				memcpy(&bits, &addr.afImmediates[lane], sizeof(bits));
+				return static_cast<int64_t>(bits);
+			}
+			if (addr.eType == OPERAND_TYPE_TEMP)
+			{
+				int lane = isRaw ? 0 : 1;
+				if (addr.eSelMode == OPERAND_4_COMPONENT_SELECT_1_MODE)
+					lane = static_cast<int>(addr.aui32Swizzle[0] & 3u);
+				else if (addr.eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE)
+					lane = static_cast<int>(addr.aui32Swizzle[lane] & 3u);
+				auto it = knownImm.find(addr.ui32RegisterNumber);
+				if (it != knownImm.end() && it->second[lane] >= 0)
+					return it->second[lane];
+			}
+			return -1;
+		};
 		map<uint32_t, bool> allStaticUavOffsets;
 		map<uint32_t, bool> hasUavAtomic;
+		map<uint32_t, bool> allStaticTgsmOffsets;
+		map<uint32_t, bool> hasTgsmAtomic;
 		for (const Instruction *pInst : allInsts)
 		{
 			const Instruction &inst = *pInst;
+			const OPCODE_TYPE op = inst.eOpcode;
+			if (op == OPCODE_IF || op == OPCODE_ELSE || op == OPCODE_ENDIF ||
+				op == OPCODE_LOOP || op == OPCODE_ENDLOOP ||
+				op == OPCODE_SWITCH || op == OPCODE_CASE || op == OPCODE_DEFAULT || op == OPCODE_ENDSWITCH ||
+				op == OPCODE_LABEL || op == OPCODE_CALL || op == OPCODE_CALLC || op == OPCODE_INTERFACE_CALL)
+			{
+				knownImm.clear();
+				continue;
+			}
 			const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
 			const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
 			if (atomic)
@@ -2012,11 +2065,11 @@ public:
 					const uint32_t slot = target.ui32RegisterNumber;
 					hasUavAtomic[slot] = true;
 					if (!allStaticUavOffsets.count(slot)) allStaticUavOffsets[slot] = true;
-					if (addr.eType == OPERAND_TYPE_IMMEDIATE32)
+					const int64_t byteOff = resolveAtomicByteOff(addr, false);
+					if (byteOff >= 0)
 					{
-						uint32_t byteOff = 0;
-						memcpy(&byteOff, &addr.afImmediates[1], sizeof(byteOff));
-						const uint32_t wordOff = byteOff / 4u;
+						mResolvedAtomicByteOff[&inst] = static_cast<uint32_t>(byteOff);
+						const uint32_t wordOff = static_cast<uint32_t>(byteOff) / 4u;
 						if (isSignedOp) { mSignedAtomicUAVs.insert(slot); mSignedAtomicWordOffsets[slot].insert(wordOff); }
 						else if (isUnsignedOp) { mUnsignedAtomicWordOffsets[slot].insert(wordOff); }
 					}
@@ -2026,9 +2079,25 @@ public:
 						if (isSignedOp) mSignedAtomicUAVs.insert(slot);
 					}
 				}
-				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY && isSignedOp)
+				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY)
 				{
-					mSignedAtomicTGSM.insert(target.ui32RegisterNumber);
+					const uint32_t slot = target.ui32RegisterNumber;
+					hasTgsmAtomic[slot] = true;
+					if (!allStaticTgsmOffsets.count(slot)) allStaticTgsmOffsets[slot] = true;
+					const bool isRaw = rawTgsmSlots.count(slot) != 0;
+					const int64_t byteOff = resolveAtomicByteOff(addr, isRaw);
+					if (byteOff >= 0)
+					{
+						mResolvedAtomicByteOff[&inst] = static_cast<uint32_t>(byteOff);
+						const uint32_t wordOff = static_cast<uint32_t>(byteOff) / 4u;
+						if (isSignedOp) { mSignedAtomicTGSM.insert(slot); mSignedAtomicTGSMWordOffsets[slot].insert(wordOff); }
+						else if (isUnsignedOp) { mUnsignedAtomicTGSMWordOffsets[slot].insert(wordOff); }
+					}
+					else
+					{
+						allStaticTgsmOffsets[slot] = false;
+						if (isSignedOp) mSignedAtomicTGSM.insert(slot);
+					}
 				}
 			}
 			else if (inst.eOpcode == OPCODE_LD_STRUCTURED || inst.eOpcode == OPCODE_STORE_STRUCTURED)
@@ -2036,6 +2105,54 @@ public:
 				const Operand &target = inst.asOperands[inst.eOpcode == OPCODE_LD_STRUCTURED ? 3 : 0];
 				if (target.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && inst.asOperands[2].eType != OPERAND_TYPE_IMMEDIATE32)
 					allStaticUavOffsets[target.ui32RegisterNumber] = false;
+				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY && inst.asOperands[2].eType != OPERAND_TYPE_IMMEDIATE32)
+					allStaticTgsmOffsets[target.ui32RegisterNumber] = false;
+			}
+			else if (inst.eOpcode == OPCODE_LD_RAW || inst.eOpcode == OPCODE_STORE_RAW)
+			{
+				const Operand &target = inst.asOperands[inst.eOpcode == OPCODE_LD_RAW ? 2 : 0];
+				if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY && inst.asOperands[1].eType != OPERAND_TYPE_IMMEDIATE32)
+					allStaticTgsmOffsets[target.ui32RegisterNumber] = false;
+			}
+			if (op == OPCODE_MOV && !inst.bSaturate && inst.ui32NumOperands >= 2 && inst.asOperands[0].eType == OPERAND_TYPE_TEMP)
+			{
+				const Operand &dst = inst.asOperands[0];
+				const Operand &src = inst.asOperands[1];
+				auto &entry = knownImm[dst.ui32RegisterNumber];
+				if (entry[0] == 0 && entry[1] == 0 && entry[2] == 0 && entry[3] == 0)
+					entry = { -1, -1, -1, -1 };
+				const uint8_t m = destLaneMask(dst);
+				if (src.eType == OPERAND_TYPE_IMMEDIATE32)
+				{
+					for (int b = 0; b < 4; ++b)
+					{
+						if (!(m & (1u << b))) continue;
+						int srcLane = 0;
+						if (src.iNumComponents > 1)
+						{
+							if (src.eSelMode == OPERAND_4_COMPONENT_SELECT_1_MODE)
+								srcLane = static_cast<int>(src.aui32Swizzle[0] & 3u);
+							else if (src.eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE)
+								srcLane = static_cast<int>(src.aui32Swizzle[b] & 3u);
+							else
+								srcLane = b;
+						}
+						uint32_t bits = 0;
+						memcpy(&bits, &src.afImmediates[srcLane], sizeof(bits));
+						entry[b] = static_cast<int64_t>(bits);
+					}
+				}
+				else
+				{
+					for (int b = 0; b < 4; ++b)
+						if (m & (1u << b)) entry[b] = -1;
+				}
+			}
+			else if (!isNonWritingOpcode(op) && inst.ui32NumOperands >= 1)
+			{
+				const uint32_t firstSrc = isTwoDestOpcode(op) ? 2u : 1u;
+				for (uint32_t d = 0; d < firstSrc && d < inst.ui32NumOperands; ++d)
+					clearKnownLanes(inst.asOperands[d]);
 			}
 		}
 		// Helper: can every atomic & structured access on a reflected UAV resolve directly to a struct member?
@@ -2055,10 +2172,9 @@ public:
 				const int first = immediate ? 1 : 0;
 				const Operand &target = inst.asOperands[first];
 				if (target.eType != OPERAND_TYPE_UNORDERED_ACCESS_VIEW || target.ui32RegisterNumber != slot) continue;
-				const Operand &addr = inst.asOperands[first + 1];
-				if (addr.eType != OPERAND_TYPE_IMMEDIATE32) return false;
-				uint32_t byteOff = 0;
-				memcpy(&byteOff, &addr.afImmediates[1], sizeof(byteOff));
+				auto offIt = mResolvedAtomicByteOff.find(&inst);
+				if (offIt == mResolvedAtomicByteOff.end()) return false;
+				uint32_t byteOff = offIt->second;
 				ShaderVarType *var = &layout->asVars[0].sType;
 				uint32_t swiz = (byteOff % 16) / 4;
 				int32_t index = -1, rebase = -1;
@@ -2074,6 +2190,12 @@ public:
 			const uint32_t slot = kv.first;
 			if (allStaticUavOffsets[slot] && !mSignedAtomicWordOffsets[slot].empty() && !mUnsignedAtomicWordOffsets[slot].empty())
 				mPerFieldWordUAVs.insert(slot);
+		}
+		for (const auto &kv : hasTgsmAtomic)
+		{
+			const uint32_t slot = kv.first;
+			if (allStaticTgsmOffsets[slot] && !mSignedAtomicTGSMWordOffsets[slot].empty() && !mUnsignedAtomicTGSMWordOffsets[slot].empty())
+				mPerFieldWordTGSM.insert(slot);
 		}
 		for (const Instruction *pInst : allInsts)
 		{
@@ -6201,6 +6323,12 @@ public:
 					ret[component] = name + "[" + ci(idx) + "].f" + to_string(wordIdx);
 					types[component] = mSignedAtomicWordOffsets[texture->ui32RegisterNumber].count(wordIdx) ? SVT_INT : SVT_UINT;
 				}
+				else if (group == (ResourceGroup)-1 && mPerFieldWordTGSM.count(texture->ui32RegisterNumber) && sscanf_s(off, "%u", &baseOff) == 1)
+				{
+					const uint32_t wordIdx = (baseOff + static_cast<uint32_t>(swiz_offsets[component])) / 4u;
+					ret[component] = name + "[" + ci(idx) + "].f" + to_string(wordIdx);
+					types[component] = mSignedAtomicTGSMWordOffsets[texture->ui32RegisterNumber].count(wordIdx) ? SVT_INT : SVT_UINT;
+				}
 				else
 					types[component] = signedWord ? SVT_INT : SVT_UINT;
 			}
@@ -6825,10 +6953,24 @@ public:
 				// bound resources. Use an inline type definition for conciseness:
 				const bool isSigned = mSignedAtomicTGSM.count(bufIndex) != 0;
 				mGroupSharedTypes[bufIndex] = isSigned ? "StructuredBuffer<int>" : "StructuredBuffer<uint>";
-				sprintf(buffer, "groupshared struct { %s val[%d]; } g%d[%d];\n",
-					isSigned ? "int" : "uint", bufStride / 4, bufIndex, bufCount);
-				mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-				mCodeStartPos += strlen(buffer);
+				string decl;
+				if (mPerFieldWordTGSM.count(bufIndex))
+				{
+					const auto &sOffs = mSignedAtomicTGSMWordOffsets[bufIndex];
+					decl = "groupshared struct {";
+					const int words = bufStride / 4;
+					for (int w = 0; w < words; ++w)
+						decl += " " + string(sOffs.count(static_cast<uint32_t>(w)) ? "int" : "uint") + " f" + to_string(w) + ";";
+					decl += " } g" + to_string(bufIndex) + "[" + to_string(bufCount) + "];\n";
+				}
+				else
+				{
+					sprintf(buffer, "groupshared struct { %s val[%d]; } g%d[%d];\n",
+						isSigned ? "int" : "uint", bufStride / 4, bufIndex, bufCount);
+					decl = buffer;
+				}
+				mOutput.insert(mOutput.begin(), decl.begin(), decl.end());
+				mCodeStartPos += decl.size();
 			}
 			// Create new map entries if there aren't any for dcl_sampler.  This can happen if
 			// there is no Resource Binding section in the shader.  TODO: probably needs to handle arrays too.
@@ -6894,9 +7036,23 @@ public:
 				int slot = atoi(op1 + 1);
 				const bool isSigned = mSignedAtomicTGSM.count(slot) != 0;
 				mGroupSharedTypes[slot] = "ByteAddressBuffer";
-				sprintf(buffer, "groupshared %s g%d[%d];\n", isSigned ? "int" : "uint", slot, bytes / 4);
-				mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-				mCodeStartPos += strlen(buffer);
+				string decl;
+				if (mPerFieldWordTGSM.count(slot))
+				{
+					const auto &sOffs = mSignedAtomicTGSMWordOffsets[slot];
+					decl = "groupshared struct {";
+					const int words = bytes / 4;
+					for (int w = 0; w < words; ++w)
+						decl += " " + string(sOffs.count(static_cast<uint32_t>(w)) ? "int" : "uint") + " f" + to_string(w) + ";";
+					decl += " } g" + to_string(slot) + ";\n";
+				}
+				else
+				{
+					sprintf(buffer, "groupshared %s g%d[%d];\n", isSigned ? "int" : "uint", slot, bytes / 4);
+					decl = buffer;
+				}
+				mOutput.insert(mOutput.begin(), decl.begin(), decl.end());
+				mCodeStartPos += decl.size();
 			}
 			else if (!strncmp(statement, "dcl_uav_typed_", strlen("dcl_uav_typed_")))
 			{
@@ -8043,6 +8199,7 @@ public:
 						}
 
 						// Structured atomics pack the element index and byte offset into one operand.
+						auto resolvedIt = mResolvedAtomicByteOff.find(instr);
 						string target;
 						if (structured)
 						{
@@ -8053,7 +8210,7 @@ public:
 							ResourceBinding *bindInfo = nullptr;
 							ConstantBuffer *layout = nullptr;
 							if (!shared && !mWordBuffers.count({ RGROUP_UAV, static_cast<uint32_t>(slot) }) &&
-								instr->asOperands[first + 1].eType == OPERAND_TYPE_IMMEDIATE32 &&
+								resolvedIt != mResolvedAtomicByteOff.end() &&
 								GetResourceFromBindingPoint(RGROUP_UAV, slot, shader->sInfo, &bindInfo) &&
 								shader->sInfo->aui32ResourceMap[RGROUP_UAV].count(bindInfo->ui32BindPoint))
 							{
@@ -8061,8 +8218,7 @@ public:
 							}
 							if (layout && !layout->asVars.empty())
 							{
-								uint32_t byteOff = 0;
-								memcpy(&byteOff, &instr->asOperands[first + 1].afImmediates[1], sizeof(byteOff));
+								uint32_t byteOff = resolvedIt->second;
 								ShaderVarType *var = &layout->asVars[0].sType;
 								uint32_t swiz = (byteOff % 16) / 4;
 								int32_t index = -1, rebase = -1;
@@ -8078,13 +8234,18 @@ public:
 								}
 							}
 							else if (!shared && mPerFieldWordUAVs.count(static_cast<uint32_t>(slot)) &&
-								instr->asOperands[first + 1].eType == OPERAND_TYPE_IMMEDIATE32)
+								resolvedIt != mResolvedAtomicByteOff.end())
 							{
-								uint32_t byteOff = 0;
-								memcpy(&byteOff, &instr->asOperands[first + 1].afImmediates[1], sizeof(byteOff));
-								const uint32_t wordIdx = byteOff / 4u;
+								const uint32_t wordIdx = resolvedIt->second / 4u;
 								target += ".f" + to_string(wordIdx);
 								signedValue = mSignedAtomicWordOffsets[static_cast<uint32_t>(slot)].count(wordIdx) != 0;
+							}
+							else if (shared && mPerFieldWordTGSM.count(static_cast<uint32_t>(slot)) &&
+								resolvedIt != mResolvedAtomicByteOff.end())
+							{
+								const uint32_t wordIdx = resolvedIt->second / 4u;
+								target += ".f" + to_string(wordIdx);
+								signedValue = mSignedAtomicTGSMWordOffsets[static_cast<uint32_t>(slot)].count(wordIdx) != 0;
 							}
 							else if (shared || type.find("<" + name + "_t>") != string::npos)
 								target += ".val[(" + offset + ") >> 2]";
@@ -8106,6 +8267,13 @@ public:
 							{
 								method = name + "." + method;
 								target = address;
+							}
+							else if (raw && mPerFieldWordTGSM.count(static_cast<uint32_t>(slot)) &&
+								resolvedIt != mResolvedAtomicByteOff.end())
+							{
+								const uint32_t wordIdx = resolvedIt->second / 4u;
+								target = name + ".f" + to_string(wordIdx);
+								signedValue = mSignedAtomicTGSMWordOffsets[static_cast<uint32_t>(slot)].count(wordIdx) != 0;
 							}
 							else if (raw)
 								target = name + "[(" + address + ") >> 2]";
@@ -9073,20 +9241,53 @@ public:
 						string suffix = width > 1 ? to_string(width) : "";
 						if (reg[0] == 'g')
 						{
-							string index = name + "[((" + address + ") >> 2)";
-							if (store)
+							if (mPerFieldWordTGSM.count(slot) && instr->asOperands[1].eType == OPERAND_TYPE_IMMEDIATE32)
 							{
-								string value = textureOperand(op3, instr->asOperands[2], mask, true);
-								const char *castFn = mSignedAtomicTGSM.count(slot) ? "asint(" : "asuint(";
-								for (int i = 0; i < width; ++i)
-									appendOutput(("  " + index + " + " + to_string(i) + "] = " + castFn + value + ")." + mask[i + 1] + ";\n").c_str());
+								uint32_t byteOff = 0;
+								memcpy(&byteOff, &instr->asOperands[1].afImmediates[0], sizeof(byteOff));
+								const uint32_t baseWord = byteOff / 4u;
+								const auto &sOffs = mSignedAtomicTGSMWordOffsets[slot];
+								if (store)
+								{
+									string value = textureOperand(op3, instr->asOperands[2], mask, true);
+									for (int i = 0; i < width; ++i)
+									{
+										const uint32_t w = baseWord + static_cast<uint32_t>(i);
+										const char *castFn = sOffs.count(w) ? "asint(" : "asuint(";
+										appendOutput(("  " + name + ".f" + to_string(w) + " = " + castFn + value + ")." + mask[i + 1] + ";\n").c_str());
+									}
+								}
+								else
+								{
+									string expr;
+									for (int i = 0; i < width; ++i)
+									{
+										if (i) expr += ", ";
+										const uint32_t w = baseWord + static_cast<uint32_t>(i);
+										const string field = name + ".f" + to_string(w);
+										expr += sOffs.count(w) ? ("asuint(" + field + ")") : field;
+									}
+									if (width > 1) expr = "uint" + suffix + "(" + expr + ")";
+									writeTextureResult(*instr, expr, true);
+								}
 							}
 							else
 							{
-								string value = index + "]";
-								for (int i = 1; i < width; ++i)
-									value += ", " + index + " + " + to_string(i) + "]";
-								writeTextureResult(*instr, "uint" + suffix + "(" + value + ")" + mask, true);
+								string index = name + "[((" + address + ") >> 2)";
+								if (store)
+								{
+									string value = textureOperand(op3, instr->asOperands[2], mask, true);
+									const char *castFn = mSignedAtomicTGSM.count(slot) ? "asint(" : "asuint(";
+									for (int i = 0; i < width; ++i)
+										appendOutput(("  " + index + " + " + to_string(i) + "] = " + castFn + value + ")." + mask[i + 1] + ";\n").c_str());
+								}
+								else
+								{
+									string value = index + "]";
+									for (int i = 1; i < width; ++i)
+										value += ", " + index + " + " + to_string(i) + "]";
+									writeTextureResult(*instr, "uint" + suffix + "(" + value + ")" + mask, true);
+								}
 							}
 						}
 						else if (store)

@@ -793,4 +793,46 @@ HsPassCP eq_hs_passthrough(InputPatch<HsPassCP, 3> ip, uint id : SV_OutputContro
 {
     return ip[id];
 }
+#elif defined(EQ_MIXED_TGSM_ATOMIC)
+struct MixedTgsmEntry
+{
+    int smin;
+    uint umin;
+    int smax;
+    uint umax;
+};
+groupshared MixedTgsmEntry shMixed[2];
+RWStructuredBuffer<MixedTgsmEntry> mixedTgsmOut : register(u0);
+
+[numthreads(4, 1, 1)]
+void eq_mixed_tgsm_atomic(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint s = gid.x & 1u;
+    if (tid.x == 0u)
+    {
+        shMixed[s].smin = 100;
+        shMixed[s].umin = 0x80000005u;
+        shMixed[s].smax = -100;
+        shMixed[s].umax = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int sv = (int)tid.x - 2;
+    uint uv = tid.x == 0u ? 0x80000001u : (tid.x * 3u);
+    InterlockedMin(shMixed[s].smin, sv);
+    InterlockedMin(shMixed[s].umin, uv);
+    InterlockedMax(shMixed[s].smax, sv);
+    InterlockedMax(shMixed[s].umax, uv);
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x == 0u)
+    {
+        mixedTgsmOut[gid.x].smin = 100;
+        mixedTgsmOut[gid.x].umin = 0x80000005u;
+        mixedTgsmOut[gid.x].smax = -100;
+        mixedTgsmOut[gid.x].umax = 0u;
+        InterlockedMin(mixedTgsmOut[gid.x].smin, shMixed[s].smin);
+        InterlockedMin(mixedTgsmOut[gid.x].umin, shMixed[s].umin);
+        InterlockedMax(mixedTgsmOut[gid.x].smax, shMixed[s].smax);
+        InterlockedMax(mixedTgsmOut[gid.x].umax, shMixed[s].umax);
+    }
+}
 #endif
