@@ -176,6 +176,9 @@ public:
 	set<uint32_t> mAtomicUAVs;
 	set<uint32_t> mSignedAtomicUAVs;
 	set<uint32_t> mSignedAtomicTGSM;
+	map<uint32_t, set<uint32_t>> mSignedAtomicWordOffsets;
+	map<uint32_t, set<uint32_t>> mUnsignedAtomicWordOffsets;
+	set<uint32_t> mPerFieldWordUAVs;
 	set<pair<ResourceGroup, uint32_t>> mWordBuffers;
 	string mRuntimeInput;
 
@@ -718,6 +721,162 @@ public:
 		mOutput.insert(mOutput.end(), signature.begin(), signature.end());
 	}
 
+	void WriteDomainSignature(Shader *shader)
+	{
+		const ShaderInfo &info = *shader->sInfo;
+		uint32_t inCP = 0;
+		string domain = "tri";
+		int domainWidth = 3;
+		for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
+		{
+			if (decl.eOpcode == OPCODE_DCL_INPUT_CONTROL_POINT_COUNT)
+				inCP = decl.value.ui32MaxOutputVertexCount;
+			else if (decl.eOpcode == OPCODE_DCL_TESS_DOMAIN)
+			{
+				if (decl.value.eTessDomain == TESSELLATOR_DOMAIN_QUAD) { domain = "quad"; domainWidth = 2; }
+				else if (decl.value.eTessDomain == TESSELLATOR_DOMAIN_ISOLINE) { domain = "isoline"; domainWidth = 2; }
+				else { domain = "tri"; domainWidth = 3; }
+			}
+		}
+
+		string declarations, args, locals;
+		// Patch constants (PCSG).
+		if (info.ui32NumPatchConstantSignatures)
+		{
+			vector<InOutSignature> tessFactors, insideFactors, userPatches;
+			for (uint32_t i = 0; i < info.ui32NumPatchConstantSignatures; ++i)
+			{
+				const auto &p = info.psPatchConstantSignatures[i];
+				if (p.SemanticName == "SV_TessFactor") tessFactors.push_back(p);
+				else if (p.SemanticName == "SV_InsideTessFactor") insideFactors.push_back(p);
+				else userPatches.push_back(p);
+			}
+			auto bySemIdx = [](const InOutSignature &a, const InOutSignature &b) { return a.ui32SemanticIndex < b.ui32SemanticIndex; };
+			sort(tessFactors.begin(), tessFactors.end(), bySemIdx);
+			sort(insideFactors.begin(), insideFactors.end(), bySemIdx);
+
+			declarations += "\nstruct DSPatch {\n";
+			set<uint32_t> declaredPC;
+			string pcUnpack;
+			auto ensurePC = [&](uint32_t reg) {
+				if (declaredPC.insert(reg).second)
+					locals += "  float4 vpc" + to_string(reg) + " = 0;\n";
+			};
+			if (!tessFactors.empty())
+			{
+				declarations += "  float edges[" + to_string(tessFactors.size()) + "] : SV_TessFactor;\n";
+				for (size_t i = 0; i < tessFactors.size(); ++i)
+				{
+					const auto &p = tessFactors[i];
+					if (!p.ui32ReadWriteMask) continue;
+					ensurePC(p.ui32Register);
+					string mask;
+					for (int lane = 0; lane < 4; ++lane)
+						if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+					pcUnpack += "  vpc" + to_string(p.ui32Register) + "." + mask + " = patch.edges[" + to_string(i) + "];\n";
+				}
+			}
+			if (!insideFactors.empty())
+			{
+				if (insideFactors.size() == 1)
+					declarations += "  float inside : SV_InsideTessFactor;\n";
+				else
+					declarations += "  float inside[" + to_string(insideFactors.size()) + "] : SV_InsideTessFactor;\n";
+				for (size_t i = 0; i < insideFactors.size(); ++i)
+				{
+					const auto &p = insideFactors[i];
+					if (!p.ui32ReadWriteMask) continue;
+					ensurePC(p.ui32Register);
+					string mask;
+					for (int lane = 0; lane < 4; ++lane)
+						if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+					string src = insideFactors.size() == 1 ? "patch.inside" : ("patch.inside[" + to_string(i) + "]");
+					pcUnpack += "  vpc" + to_string(p.ui32Register) + "." + mask + " = " + src + ";\n";
+				}
+			}
+			const auto sepPC = userPatches.empty() ? set<uint32_t>() : SeparateFields(userPatches.data(), static_cast<uint32_t>(userPatches.size()));
+			for (uint32_t i = 0; i < userPatches.size(); ++i)
+			{
+				const auto &p = userPatches[i];
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "patchVal" + to_string(i);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sepPC.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
+				if (sepPC.count(i)) field += "[0]";
+				if (p.ui32ReadWriteMask)
+				{
+					ensurePC(p.ui32Register);
+					string val = "patch." + field;
+					if (type != "float") val = "asfloatbits(" + val + ")";
+					pcUnpack += "  vpc" + to_string(p.ui32Register) + "." + mask + " = " + val + ";\n";
+				}
+			}
+			declarations += "};\n";
+			args += "  DSPatch patch,\n";
+			locals += pcUnpack;
+		}
+
+		args += "  float" + to_string(domainWidth) + " vDomain : SV_DomainLocation,\n";
+
+		// Control point inputs (ISGN).
+		if (info.ui32NumInputSignatures && inCP > 0)
+		{
+			const uint32_t count = info.ui32NumInputSignatures;
+			const auto *sig = info.psInputSignatures;
+			const auto sep = SeparateFields(sig, count);
+			uint32_t slots = 0;
+			string cpUnpack;
+			declarations += "\nstruct DSInput {\n";
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				const auto &p = sig[i];
+				if (p.ui32Register >= 32) continue;
+				string mask;
+				for (int lane = 0; lane < 4; ++lane)
+					if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+				string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+				string field = "value" + to_string(i);
+				declarations += "  " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + field + (sep.count(i) ? "[1] : " : " : ") + p.SemanticName + to_string(p.ui32SemanticIndex) + ";\n";
+				if (sep.count(i)) field += "[0]";
+				slots = max(slots, p.ui32Register + 1);
+				string val = "controlPoints[i]." + field;
+				if (type != "float") val = "asfloatbits(" + val + ")";
+				cpUnpack += "    vicp[i][" + to_string(p.ui32Register) + "]." + mask + " = " + val + ";\n";
+			}
+			declarations += "};\n";
+			if (slots)
+			{
+				args += "  const OutputPatch<DSInput, " + to_string(inCP) + "> controlPoints,\n";
+				locals += "  float4 vicp[" + to_string(inCP) + "][" + to_string(slots) + "];\n";
+				locals += "  [unroll] for (int i = 0; i < " + to_string(inCP) + "; ++i) {\n" + cpUnpack + "  }\n";
+			}
+		}
+
+		// Domain shader outputs (OSGN).
+		set<uint32_t> declaredOutputs;
+		for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
+		{
+			const auto &p = info.psOutputSignatures[i];
+			if (p.ui32Register >= 32) continue;
+			string mask;
+			for (int lane = 0; lane < 4; ++lane)
+				if (p.ui32Mask & (1 << lane)) mask += "xyzw"[lane];
+			string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
+			string var = "out_" + to_string(i);
+			string slot = to_string(p.ui32Register);
+			args += "  out " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + var + " : " + p.SemanticName + to_string(p.ui32SemanticIndex) + ",\n";
+			if (declaredOutputs.insert(p.ui32Register).second) locals += "  float4 o" + slot + " = 0;\n";
+			string val = "o" + slot + "." + mask;
+			if (type != "float") val = "as" + type + "(" + val + ")";
+			mOutputAssignments += "  " + var + " = " + val + ";\n";
+		}
+		if (!args.empty()) args.resize(args.size() - 2);
+		string signature = declarations + "\n[domain(\"" + domain + "\")]\nvoid main(\n" + args + ")\n{\n" + locals;
+		mOutput.insert(mOutput.end(), signature.begin(), signature.end());
+	}
+
 	// One DXBC register can hold several independent semantics. Assemble its
 	// lanes before the first instruction and unpack them on every return.
 	void WriteDX11Signature(Shader *shader)
@@ -726,6 +885,7 @@ public:
 		// and can move SV_IsFrontFace out of a packed register. Distinguish linkage changes from SV_Target metadata
 		// differences. Add regression cases for sparse inputs and packed system values before changing the layout.
 		if (shader->eShaderType == GEOMETRY_SHADER) return WriteGeometrySignature(shader);
+		if (shader->eShaderType == DOMAIN_SHADER) return WriteDomainSignature(shader);
 		string attributes, args, generatedInputs, locals;
 		const ShaderInfo &info = *shader->sInfo;
 		for (const Declaration &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
@@ -1553,18 +1713,87 @@ public:
 	// Some details missing from the binding table can be inferred from the instructions.
 	void ResolveResourceTypes(Shader *shader)
 	{
+		map<uint32_t, bool> allStaticUavOffsets;
+		map<uint32_t, bool> hasUavAtomic;
 		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 		{
-			if (inst.eOpcode == OPCODE_ATOMIC_IMAX || inst.eOpcode == OPCODE_ATOMIC_IMIN ||
-				inst.eOpcode == OPCODE_IMM_ATOMIC_IMAX || inst.eOpcode == OPCODE_IMM_ATOMIC_IMIN)
+			const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
+			const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
+			if (atomic)
+			{
+				const int first = immediate ? 1 : 0;
+				const Operand &target = inst.asOperands[first];
+				const Operand &addr = inst.asOperands[first + 1];
+				const bool isSignedOp = inst.eOpcode == OPCODE_ATOMIC_IMAX || inst.eOpcode == OPCODE_ATOMIC_IMIN ||
+					inst.eOpcode == OPCODE_IMM_ATOMIC_IMAX || inst.eOpcode == OPCODE_IMM_ATOMIC_IMIN;
+				const bool isUnsignedOp = inst.eOpcode == OPCODE_ATOMIC_UMAX || inst.eOpcode == OPCODE_ATOMIC_UMIN ||
+					inst.eOpcode == OPCODE_IMM_ATOMIC_UMAX || inst.eOpcode == OPCODE_IMM_ATOMIC_UMIN;
+				if (target.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
+				{
+					const uint32_t slot = target.ui32RegisterNumber;
+					hasUavAtomic[slot] = true;
+					if (!allStaticUavOffsets.count(slot)) allStaticUavOffsets[slot] = true;
+					if (addr.eType == OPERAND_TYPE_IMMEDIATE32)
+					{
+						uint32_t byteOff = 0;
+						memcpy(&byteOff, &addr.afImmediates[1], sizeof(byteOff));
+						const uint32_t wordOff = byteOff / 4u;
+						if (isSignedOp) { mSignedAtomicUAVs.insert(slot); mSignedAtomicWordOffsets[slot].insert(wordOff); }
+						else if (isUnsignedOp) { mUnsignedAtomicWordOffsets[slot].insert(wordOff); }
+					}
+					else
+					{
+						allStaticUavOffsets[slot] = false;
+						if (isSignedOp) mSignedAtomicUAVs.insert(slot);
+					}
+				}
+				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY && isSignedOp)
+				{
+					mSignedAtomicTGSM.insert(target.ui32RegisterNumber);
+				}
+			}
+			else if (inst.eOpcode == OPCODE_LD_STRUCTURED || inst.eOpcode == OPCODE_STORE_STRUCTURED)
+			{
+				const Operand &target = inst.asOperands[inst.eOpcode == OPCODE_LD_STRUCTURED ? 3 : 0];
+				if (target.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && inst.asOperands[2].eType != OPERAND_TYPE_IMMEDIATE32)
+					allStaticUavOffsets[target.ui32RegisterNumber] = false;
+			}
+		}
+		// Helper: can every atomic & structured access on a reflected UAV resolve directly to a struct member?
+		auto canKeepReflectedStruct = [&](uint32_t slot) -> bool {
+			if (!allStaticUavOffsets.count(slot) || !allStaticUavOffsets[slot]) return false;
+			if (!shader->sInfo->aui32ResourceMap[RGROUP_UAV].count(slot)) return false;
+			ConstantBuffer *layout = nullptr;
+			GetConstantBufferFromBindingPoint(RGROUP_UAV, slot, shader->sInfo, &layout);
+			if (!layout || layout->asVars.empty())
+				return false;
+			for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 			{
 				const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
-				const Operand &target = inst.asOperands[immediate ? 1 : 0];
-				if (target.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
-					mSignedAtomicUAVs.insert(target.ui32RegisterNumber);
-				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY)
-					mSignedAtomicTGSM.insert(target.ui32RegisterNumber);
+				const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
+				if (!atomic) continue;
+				const int first = immediate ? 1 : 0;
+				const Operand &target = inst.asOperands[first];
+				if (target.eType != OPERAND_TYPE_UNORDERED_ACCESS_VIEW || target.ui32RegisterNumber != slot) continue;
+				const Operand &addr = inst.asOperands[first + 1];
+				if (addr.eType != OPERAND_TYPE_IMMEDIATE32) return false;
+				uint32_t byteOff = 0;
+				memcpy(&byteOff, &addr.afImmediates[1], sizeof(byteOff));
+				ShaderVarType *var = &layout->asVars[0].sType;
+				uint32_t swiz = (byteOff % 16) / 4;
+				int32_t index = -1, rebase = -1;
+				if (var->Class == SVC_STRUCT && !GetShaderVarFromOffset(byteOff / 16, &swiz, layout, &var, &index, &rebase))
+					return false;
+				if (var->Type != SVT_INT && var->Type != SVT_UINT)
+					return false;
 			}
+			return true;
+		};
+		for (const auto &kv : hasUavAtomic)
+		{
+			const uint32_t slot = kv.first;
+			if (allStaticUavOffsets[slot] && !mSignedAtomicWordOffsets[slot].empty() && !mUnsignedAtomicWordOffsets[slot].empty())
+				mPerFieldWordUAVs.insert(slot);
 		}
 		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 		{
@@ -1604,7 +1833,11 @@ public:
 			if (!uav && target.eType != OPERAND_TYPE_RESOURCE) continue;
 			uint32_t slot = target.ui32RegisterNumber;
 			// Typed interlocked operations require a scalar UAV even with stripped reflection.
-			if (atomic) mAtomicUAVs.insert(slot);
+			if (atomic)
+			{
+				mAtomicUAVs.insert(slot);
+				if (uav && canKeepReflectedStruct(slot)) continue;
+			}
 			else if (inst.asOperands[2].eType == OPERAND_TYPE_IMMEDIATE32) continue;
 
 			// A runtime byte address can cross member boundaries. Use the same word array
@@ -1618,8 +1851,21 @@ public:
 			GetConstantBufferFromBindingPoint(group, slot, shader->sInfo, &layout);
 			if (!layout || !layout->ui32TotalSizeInBytes) throw runtime_error("Missing structured buffer stride");
 			string name = (uav ? mUAVNames : mTextureNames).at(slot);
-			const char *wordType = (uav && mSignedAtomicUAVs.count(slot)) ? "int" : "uint";
-			string def = "struct " + name + "_t { " + wordType + " val[" + to_string(layout->ui32TotalSizeInBytes / 4) + "]; };\n";
+			string def;
+			if (uav && mPerFieldWordUAVs.count(slot))
+			{
+				const auto &sOffs = mSignedAtomicWordOffsets[slot];
+				def = "struct " + name + "_t {\n";
+				const uint32_t words = layout->ui32TotalSizeInBytes / 4;
+				for (uint32_t w = 0; w < words; ++w)
+					def += "  " + string(sOffs.count(w) ? "int" : "uint") + " f" + to_string(w) + ";\n";
+				def += "};\n";
+			}
+			else
+			{
+				const char *wordType = (uav && mSignedAtomicUAVs.count(slot)) ? "int" : "uint";
+				def = "struct " + name + "_t { " + wordType + " val[" + to_string(layout->ui32TotalSizeInBytes / 4) + "]; };\n";
+			}
 			mOutput.insert(mOutput.end(), def.begin(), def.end());
 			type->second.replace(type->second.find('<'), string::npos, "<" + name + "_t>");
 		}
@@ -5591,7 +5837,15 @@ public:
 				ret[component] = buffer;
 				const bool signedWord = (group == RGROUP_UAV && mSignedAtomicUAVs.count(texture->ui32RegisterNumber))
 					|| (group == (ResourceGroup)-1 && mSignedAtomicTGSM.count(texture->ui32RegisterNumber));
-				types[component] = signedWord ? SVT_INT : SVT_UINT;
+				unsigned int baseOff = 0;
+				if (group == RGROUP_UAV && mPerFieldWordUAVs.count(texture->ui32RegisterNumber) && sscanf_s(off, "%u", &baseOff) == 1)
+				{
+					const uint32_t wordIdx = (baseOff + static_cast<uint32_t>(swiz_offsets[component])) / 4u;
+					ret[component] = name + "[" + ci(idx) + "].f" + to_string(wordIdx);
+					types[component] = mSignedAtomicWordOffsets[texture->ui32RegisterNumber].count(wordIdx) ? SVT_INT : SVT_UINT;
+				}
+				else
+					types[component] = signedWord ? SVT_INT : SVT_UINT;
 			}
 			return true;
 		}
@@ -6147,15 +6401,29 @@ public:
 					if (uav && strstr(statement, "_glc")) rw = "globallycoherent " + rw;
 					names[bufIndex] = name;
 					(uav ? mUAVType : mTextureType)[bufIndex] = rw + "StructuredBuffer<" + name + "_t>";
-					const char *wordType = (uav && mSignedAtomicUAVs.count(bufIndex)) ? "int" : "uint";
-					sprintf(buffer, "struct %c%d_t {\n"
-						"  %s val[%d];\n"
-						"};\n"
-						"%sStructuredBuffer<%c%d_t> %c%d : register(%c%d);\n\n",
-						prefix, bufIndex, wordType, bufStride / 4, rw.c_str(),
-						prefix, bufIndex, prefix, bufIndex, prefix, bufIndex);
-					mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-					mCodeStartPos += strlen(buffer);
+					string decl;
+					if (uav && mPerFieldWordUAVs.count(bufIndex))
+					{
+						const auto &sOffs = mSignedAtomicWordOffsets[bufIndex];
+						decl = "struct " + name + "_t {\n";
+						const int words = bufStride / 4;
+						for (int w = 0; w < words; ++w)
+							decl += "  " + string(sOffs.count(static_cast<uint32_t>(w)) ? "int" : "uint") + " f" + to_string(w) + ";\n";
+						decl += "};\n" + rw + "StructuredBuffer<" + name + "_t> " + name + " : register(" + name + ");\n\n";
+					}
+					else
+					{
+						const char *wordType = (uav && mSignedAtomicUAVs.count(bufIndex)) ? "int" : "uint";
+						sprintf(buffer, "struct %c%d_t {\n"
+							"  %s val[%d];\n"
+							"};\n"
+							"%sStructuredBuffer<%c%d_t> %c%d : register(%c%d);\n\n",
+							prefix, bufIndex, wordType, bufStride / 4, rw.c_str(),
+							prefix, bufIndex, prefix, bufIndex, prefix, bufIndex);
+						decl = buffer;
+					}
+					mOutput.insert(mOutput.begin(), decl.begin(), decl.end());
+					mCodeStartPos += decl.size();
 
 					if (bufStride % 4) {
 						// I don't think this is ordinarily possible since almost all data types are 32bits
@@ -6543,7 +6811,10 @@ public:
 					//strcmp(statement, "dcl_input_siv") && 
 					strcmp(statement, "dcl_input_ps") && 
 					strcmp(statement, "dcl_input_ps_sgv") &&
-					strcmp(statement, "dcl_input_ps_siv"))
+					strcmp(statement, "dcl_input_ps_siv") &&
+					strcmp(statement, "dcl_input_control_point_count") &&
+					strcmp(statement, "dcl_tessellator_domain") &&
+					!(shader->eShaderType == DOMAIN_SHADER && !strcmp(statement, "dcl_input")))
 				{
 					// Other declarations, unforeseen.
 					sprintf(buffer, "// Needs manual fix for instruction:\n");
@@ -7317,7 +7588,43 @@ public:
 							string element = textureOperand(addr, instr->asOperands[first + 1], ".x", true);
 							string offset = textureOperand(op15, instr->asOperands[first + 1], ".y", true);
 							target = name + "[" + element + "]";
-							if (shared || type.find("<" + name + "_t>") != string::npos)
+							ResourceBinding *bindInfo = nullptr;
+							ConstantBuffer *layout = nullptr;
+							if (!shared && !mWordBuffers.count({ RGROUP_UAV, static_cast<uint32_t>(slot) }) &&
+								instr->asOperands[first + 1].eType == OPERAND_TYPE_IMMEDIATE32 &&
+								GetResourceFromBindingPoint(RGROUP_UAV, slot, shader->sInfo, &bindInfo) &&
+								shader->sInfo->aui32ResourceMap[RGROUP_UAV].count(bindInfo->ui32BindPoint))
+							{
+								GetConstantBufferFromBindingPoint(RGROUP_UAV, bindInfo->ui32BindPoint, shader->sInfo, &layout);
+							}
+							if (layout && !layout->asVars.empty())
+							{
+								uint32_t byteOff = 0;
+								memcpy(&byteOff, &instr->asOperands[first + 1].afImmediates[1], sizeof(byteOff));
+								ShaderVarType *var = &layout->asVars[0].sType;
+								uint32_t swiz = (byteOff % 16) / 4;
+								int32_t index = -1, rebase = -1;
+								if (var->Class != SVC_STRUCT || GetShaderVarFromOffset(byteOff / 16, &swiz, layout, &var, &index, &rebase))
+								{
+									target += structuredMember(var, byteOff);
+									signedValue = (var->Type == SVT_INT);
+								}
+								else
+								{
+									logDecompileError("Cannot identify atomic member of " + name);
+									break;
+								}
+							}
+							else if (!shared && mPerFieldWordUAVs.count(static_cast<uint32_t>(slot)) &&
+								instr->asOperands[first + 1].eType == OPERAND_TYPE_IMMEDIATE32)
+							{
+								uint32_t byteOff = 0;
+								memcpy(&byteOff, &instr->asOperands[first + 1].afImmediates[1], sizeof(byteOff));
+								const uint32_t wordIdx = byteOff / 4u;
+								target += ".f" + to_string(wordIdx);
+								signedValue = mSignedAtomicWordOffsets[static_cast<uint32_t>(slot)].count(wordIdx) != 0;
+							}
+							else if (shared || type.find("<" + name + "_t>") != string::npos)
 								target += ".val[(" + offset + ") >> 2]";
 							else if (integerTexture(type))
 							{

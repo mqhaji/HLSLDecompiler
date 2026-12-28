@@ -60,7 +60,10 @@ $cases = @(
     @("cs_5_0", "eq_word_to_float_index"),
     @("ps_5_0", "eq_eval_and_fma"),
     @("cs_5_0", "eq_swapc_and_int_uav"),
-    @("cs_5_0", "eq_signed_atomics")
+    @("cs_5_0", "eq_signed_atomics"),
+    @("cs_5_0", "eq_mixed_atomic"),
+    @("ds_5_0", "eq_ds_tri"),
+    @("ds_5_0", "eq_ds_quad")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {
@@ -93,7 +96,9 @@ foreach ($case in $cases) {
         if ($entry -eq "unboundedTable" -or $entry -eq "eq_sm51_unbounded") { $optFlags += "/enable_unbounded_descriptor_tables" }
         & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
-        $warpPairs.Add("$file`t$file.new.cso")
+        if (!$profile.StartsWith("ds_") -and !$profile.StartsWith("hs_")) {
+            $warpPairs.Add("$file`t$file.new.cso")
+        }
         $signature = Get-ShaderSignature "$file.asm"
         if (!$signature -and !$profile.StartsWith("cs_")) { throw "No signature in $file.asm" }
         if ($signature -ne (Get-ShaderSignature "$file.new.asm")) {

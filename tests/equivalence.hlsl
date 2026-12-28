@@ -672,4 +672,55 @@ void eq_signed_atomics(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         statsOut[gid.x].uminVal = gUnsigned[0];
     }
 }
+
+#elif defined(EQ_MIXED_ATOMIC)
+struct MixedStats
+{
+    int smax;
+    uint umin;
+    int smin;
+    uint umax;
+};
+RWStructuredBuffer<MixedStats> mixedBuf : register(u0);
+
+[numthreads(4, 1, 1)]
+void eq_mixed_atomic(uint3 tid : SV_DispatchThreadID)
+{
+    int s = (int)tid.x - 2;
+    uint u = (tid.x == 0u) ? 0x80000001u : (tid.x * 3u);
+    InterlockedMax(mixedBuf[0].smax, s);
+    InterlockedMin(mixedBuf[0].umin, u);
+    InterlockedMin(mixedBuf[0].smin, s);
+    InterlockedMax(mixedBuf[0].umax, u);
+}
+
+#elif defined(EQ_DS_TRI)
+struct DsTriCP { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct DsTriPatch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; float extra : EXTRA; };
+struct DsTriOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+[domain("tri")]
+DsTriOut eq_ds_tri(DsTriPatch p, float3 uvw : SV_DomainLocation, const OutputPatch<DsTriCP, 3> op)
+{
+    DsTriOut o;
+    o.pos = op[0].pos * uvw.x + op[1].pos * uvw.y + op[2].pos * uvw.z;
+    o.uv = op[0].uv * uvw.x + op[1].uv * uvw.y + op[2].uv * uvw.z + p.extra;
+    return o;
+}
+
+#elif defined(EQ_DS_QUAD)
+struct DsQuadCP { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct DsQuadPatch { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; float2 extra : EXTRA; };
+struct DsQuadOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+[domain("quad")]
+DsQuadOut eq_ds_quad(DsQuadPatch p, float2 uv : SV_DomainLocation, const OutputPatch<DsQuadCP, 4> op)
+{
+    DsQuadOut o;
+    float4 a = lerp(op[0].pos, op[1].pos, uv.x);
+    float4 b = lerp(op[2].pos, op[3].pos, uv.x);
+    o.pos = lerp(a, b, uv.y);
+    o.uv = uv + p.extra;
+    return o;
+}
 #endif

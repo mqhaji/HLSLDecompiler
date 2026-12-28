@@ -581,6 +581,7 @@ const uint32_t* DecodeDeclaration(Shader* psShader, const uint32_t* pui32Token, 
         }
 		case OPCODE_DCL_INPUT_CONTROL_POINT_COUNT:
 		{
+			psDecl->value.ui32MaxOutputVertexCount = DecodeOutputControlPointCount(*pui32Token);
 			break;
 		}
 		case OPCODE_HS_DECLS:
