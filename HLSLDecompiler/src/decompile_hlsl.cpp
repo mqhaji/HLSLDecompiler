@@ -590,8 +590,8 @@ public:
 				{
 					string name = type == OPERAND_TYPE_INPUT_PRIMITIVEID ? "vPrim" : "vGSInstanceID";
 					string semantic = type == OPERAND_TYPE_INPUT_PRIMITIVEID ? "SV_PrimitiveID" : "SV_GSInstanceID";
-					args += "  uint in_" + name + " : " + semantic + ",\n";
-					locals += "  float " + name + " = asfloatbits(in_" + name + ");\n";
+					args += "  uint " + name + " : " + semantic + ",\n";
+					nativeUintInputs.insert(name);
 				}
 			}
 		}
@@ -687,9 +687,9 @@ public:
 				default: continue;
 			}
 			string &inputs = semantic == "SV_Coverage" ? generatedInputs : args;
-			inputs += "  uint" + width + " in_" + reg + " : " + semantic + ",\n";
-			mRuntimeInput = "asuint(" + reg + ".x)";
-			locals += "  float" + width + " " + reg + " = asfloatbits(in_" + reg + ");\n";
+			inputs += "  uint" + width + " " + reg + " : " + semantic + ",\n";
+			nativeUintInputs.insert(reg);
+			mRuntimeInput = reg + (width.empty() ? "" : ".x");
 		}
 
 		if (shader->eShaderType == COMPUTE_SHADER)
@@ -703,10 +703,10 @@ public:
 			{
 				if (args.find("SV_GroupID") == string::npos)
 				{
-					args += "  uint3 in_vThreadGroupID : SV_GroupID,\n";
-					locals += "  float3 vThreadGroupID = asfloatbits(in_vThreadGroupID);\n";
+					args += "  uint3 vThreadGroupID : SV_GroupID,\n";
+					nativeUintInputs.insert("vThreadGroupID");
 				}
-				mRuntimeInput = "asuint(vThreadGroupID.x)";
+				mRuntimeInput = "vThreadGroupID.x";
 			}
 		}
 
@@ -768,7 +768,7 @@ public:
 					else if (!_stricmp(semantic.c_str(), "SV_StencilRef")) reg = "oStencilRef";
 					else if (!_stricmp(semantic.c_str(), "SV_PrimitiveID")) reg = "vPrim";
 					else { logDecompileError("Unknown system value " + semantic); continue; }
-					if (!output && reg == "vCoverage" && generatedInputs.find("in_vCoverage") != string::npos) continue;
+					if (!output && reg == "vCoverage" && nativeUintInputs.count("vCoverage")) continue;
 					mask = "x";
 				}
 				else
@@ -2450,7 +2450,7 @@ public:
 		}
 	}
 
-	static void applySwizzleLiteral(char *right, char *right2, bool useInt, size_t pos, char idx[4])
+	static void applySwizzleLiteral(char *right, char *right2, bool useInt, size_t pos, char idx[4], bool allowScalar = false)
 	{
 		// Single literal?
 		const char *end = strrchr(right, ')');
@@ -2478,6 +2478,25 @@ public:
 				break;
 			start = comma + 1;
 		}
+		if (allowScalar && pos > 1)
+		{
+			const string first = values[idx[0]].empty() ? "0" : values[idx[0]];
+			bool allSame = true;
+			for (size_t i = 1; i < pos; ++i)
+			{
+				const string current = values[idx[i]].empty() ? "0" : values[idx[i]];
+				if (current != first)
+				{
+					allSame = false;
+					break;
+				}
+			}
+			if (allSame)
+			{
+				strcpy_s(right2, opcodeSize, first.c_str());
+				return;
+			}
+		}
 		string result;
 		if (pos > 1)
 			result = string(useInt ? "int" : "float") + to_string(pos) + "(";
@@ -2493,7 +2512,7 @@ public:
 		strcpy_s(right2, opcodeSize, result.c_str());
 	}
 
-	void applySwizzle(const char *left, char *right, bool useInt = false)
+	void applySwizzle(const char *left, char *right, bool useInt = false, bool allowScalar = false)
 	{
 		char right2[opcodeSize];
 
@@ -2551,7 +2570,7 @@ public:
 			strcpy_s(right2, right);
 		// literal?
 		else if (right[0] == 'l')
-			applySwizzleLiteral(right, right2, useInt, pos, idx);
+			applySwizzleLiteral(right, right2, useInt, pos, idx, allowScalar);
 		else if (right[0] == 'c' && right[1] != 'b')
 		{
 			//dx9 const register, start with c
@@ -2687,6 +2706,11 @@ public:
 			//  changed to just use sscanf_s as a more reliable way of parsing, although it's a risky change.
 			if (!strncmp(right2, "cb", 2) || !strncmp(right2, "icb[", 4))
 				ResolveBufferOperand(right2);
+		}
+		if (!useInt && isNativeUintInput(right2))
+		{
+			string wrapped = (absolute || negative ? "asfloat(" : "asfloatbits(") + string(right2) + ")";
+			strcpy_s(right2, opcodeSize, wrapped.c_str());
 		}
 		if (absolute && negative)
 			sprintf_s(right, opcodeSize, "-abs(%s)", right2);
@@ -3021,7 +3045,7 @@ public:
 
 	// fixImm now reads these values directly from the decoded operand.
 	// DXBC registers are untyped. Keep the bits in float storage until an opcode needs integers.
-	static char *integerOperand(char *target, bool isUnsigned)
+	char *integerOperand(char *target, bool isUnsigned) const
 	{
 		string arg = target;
 		bool negative = !arg.empty() && arg.front() == '-';
@@ -3041,6 +3065,10 @@ public:
 				arg = vector && !negative ? "u" + arg : "asuint(" + arg + ")";
 			else if (scalar && (arg.compare(0, 2, "0x") == 0 || arg == "-2147483648"))
 				arg = "asint(" + arg + ")";
+		}
+		else if (isUnsigned && !negative && !absolute && isNativeUintInput(arg))
+		{
+			// Already declared as a native uint/uint3 system-value input.
 		}
 		else
 		{
@@ -3859,30 +3887,797 @@ public:
 	}
 
 	// FXC can flush an integer payload held in a float temporary to zero when
-	// merging two branches. Keep these registers as raw words across the merge.
+	// merging two branches. Track per-(register, lane) value kind and liveness so
+	// only registers with raw/integer payloads live across merges are promoted.
+	set<string> nativeUintInputs;
 	set<unsigned> wordTemps;
+	vector<bool> movcNeedsBits;
+	size_t currentInstIndex = 0;
 
-	void FindWordTemps(const vector<Instruction> &code)
+	bool isNativeUintInput(const string &expr) const
 	{
-		int depth = 0;
+		size_t start = expr.find_first_not_of("-|");
+		if (start == string::npos) return false;
+		size_t end = expr.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", start);
+		return nativeUintInputs.count(expr.substr(start, end - start)) != 0;
+	}
+
+	static uint8_t destLaneMask(const Operand &op)
+	{
+		uint8_t mask = static_cast<uint8_t>(op.ui32CompMask & 0xFu);
+		return mask ? mask : 0xFu;
+	}
+
+	static uint8_t srcLaneMask(const Operand &op, uint8_t dstMask)
+	{
+		if (op.iNumComponents == 1) return 1u;
+		uint8_t used = 0;
+		for (int b = 0; b < 4; ++b)
+		{
+			if (!(dstMask & (1u << b))) continue;
+			if (op.eSelMode == OPERAND_4_COMPONENT_SELECT_1_MODE)
+				used |= static_cast<uint8_t>(1u << (op.aui32Swizzle[0] & 3u));
+			else if (op.eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE)
+				used |= static_cast<uint8_t>(1u << (op.aui32Swizzle[b] & 3u));
+			else
+				used |= static_cast<uint8_t>(1u << b);
+		}
+		return used ? used : 0xFu;
+	}
+
+	static bool immediateLaneIsRaw(const Operand &op, int lane)
+	{
+		if (lane < 0 || lane >= 4) return false;
+		uint32_t bits = 0;
+		memcpy(&bits, &op.afImmediates[lane], sizeof(bits));
+		if ((bits & 0x007fffffu) && !(bits & 0x7f800000u)) return true;  // subnormal
+		if (bits == 0x80000000u) return true;                             // -0.0 / sign mask
+		if ((bits & 0x7f800000u) == 0x7f800000u) return true;             // Inf / NaN
+		return false;
+	}
+
+	static bool varTypeContainsNonFloat(const ShaderVarType &type)
+	{
+		if (type.MemberCount > 0 && type.Members != nullptr)
+		{
+			for (uint32_t i = 0; i < type.MemberCount; ++i)
+			{
+				if (varTypeContainsNonFloat(type.Members[i])) return true;
+			}
+			return false;
+		}
+		return type.Type != SVT_FLOAT;
+	}
+
+	static bool isIntegerLikeOpcode(OPCODE_TYPE opcode)
+	{
+		switch (opcode)
+		{
+			case OPCODE_IADD: case OPCODE_IMAD: case OPCODE_UMAD:
+			case OPCODE_IMIN: case OPCODE_IMAX: case OPCODE_UMIN: case OPCODE_UMAX:
+			case OPCODE_IMUL: case OPCODE_UMUL: case OPCODE_UDIV: case OPCODE_INEG:
+			case OPCODE_AND: case OPCODE_OR: case OPCODE_XOR: case OPCODE_NOT:
+			case OPCODE_ISHL: case OPCODE_ISHR: case OPCODE_USHR:
+			case OPCODE_UBFE: case OPCODE_IBFE: case OPCODE_BFI: case OPCODE_BFREV:
+			case OPCODE_COUNTBITS: case OPCODE_FIRSTBIT_HI: case OPCODE_FIRSTBIT_LO: case OPCODE_FIRSTBIT_SHI:
+			case OPCODE_ITOF: case OPCODE_UTOF:
+			case OPCODE_IEQ: case OPCODE_INE: case OPCODE_ILT: case OPCODE_IGE: case OPCODE_ULT: case OPCODE_UGE:
+			case OPCODE_STORE_RAW: case OPCODE_STORE_STRUCTURED:
+			case OPCODE_ATOMIC_AND: case OPCODE_ATOMIC_OR: case OPCODE_ATOMIC_XOR:
+			case OPCODE_ATOMIC_CMP_STORE: case OPCODE_ATOMIC_IADD:
+			case OPCODE_ATOMIC_IMAX: case OPCODE_ATOMIC_IMIN: case OPCODE_ATOMIC_UMAX: case OPCODE_ATOMIC_UMIN:
+			case OPCODE_IMM_ATOMIC_ALLOC: case OPCODE_IMM_ATOMIC_CONSUME:
+			case OPCODE_IMM_ATOMIC_IADD: case OPCODE_IMM_ATOMIC_AND: case OPCODE_IMM_ATOMIC_OR:
+			case OPCODE_IMM_ATOMIC_XOR: case OPCODE_IMM_ATOMIC_EXCH: case OPCODE_IMM_ATOMIC_CMP_EXCH:
+			case OPCODE_IMM_ATOMIC_IMAX: case OPCODE_IMM_ATOMIC_IMIN:
+			case OPCODE_IMM_ATOMIC_UMAX: case OPCODE_IMM_ATOMIC_UMIN:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static bool isAlwaysFloatOpcode(OPCODE_TYPE opcode)
+	{
+		switch (opcode)
+		{
+			case OPCODE_ADD: case OPCODE_MUL: case OPCODE_MAD: case OPCODE_DIV:
+			case OPCODE_DP2: case OPCODE_DP3: case OPCODE_DP4:
+			case OPCODE_RSQ: case OPCODE_SQRT: case OPCODE_LOG: case OPCODE_EXP:
+			case OPCODE_FRC: case OPCODE_MIN: case OPCODE_MAX:
+			case OPCODE_ROUND_NE: case OPCODE_ROUND_NI: case OPCODE_ROUND_PI: case OPCODE_ROUND_Z:
+			case OPCODE_RCP: case OPCODE_SINCOS:
+			case OPCODE_DERIV_RTX: case OPCODE_DERIV_RTY:
+			case OPCODE_DERIV_RTX_COARSE: case OPCODE_DERIV_RTX_FINE:
+			case OPCODE_DERIV_RTY_COARSE: case OPCODE_DERIV_RTY_FINE:
+			case OPCODE_ITOF: case OPCODE_UTOF: case OPCODE_F16TOF32:
+			case OPCODE_SAMPLE: case OPCODE_SAMPLE_C: case OPCODE_SAMPLE_C_LZ:
+			case OPCODE_SAMPLE_L: case OPCODE_SAMPLE_D: case OPCODE_SAMPLE_B:
+			case OPCODE_GATHER4: case OPCODE_GATHER4_C: case OPCODE_GATHER4_PO: case OPCODE_GATHER4_PO_C:
+			case OPCODE_LOD:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static bool isAlwaysRawOpcode(OPCODE_TYPE opcode)
+	{
+		switch (opcode)
+		{
+			case OPCODE_IADD: case OPCODE_IMAD: case OPCODE_UMAD:
+			case OPCODE_IMIN: case OPCODE_IMAX: case OPCODE_UMIN: case OPCODE_UMAX:
+			case OPCODE_IMUL: case OPCODE_UMUL: case OPCODE_UDIV: case OPCODE_INEG:
+			case OPCODE_AND: case OPCODE_OR: case OPCODE_XOR: case OPCODE_NOT:
+			case OPCODE_ISHL: case OPCODE_ISHR: case OPCODE_USHR:
+			case OPCODE_FTOI: case OPCODE_FTOU:
+			case OPCODE_UBFE: case OPCODE_IBFE: case OPCODE_BFI: case OPCODE_BFREV:
+			case OPCODE_COUNTBITS: case OPCODE_FIRSTBIT_HI: case OPCODE_FIRSTBIT_LO: case OPCODE_FIRSTBIT_SHI:
+			case OPCODE_F32TOF16:
+			case OPCODE_EQ: case OPCODE_NE: case OPCODE_LT: case OPCODE_GE:
+			case OPCODE_IEQ: case OPCODE_INE: case OPCODE_ILT: case OPCODE_IGE: case OPCODE_ULT: case OPCODE_UGE:
+			case OPCODE_LD_RAW: case OPCODE_LD_STRUCTURED:
+			case OPCODE_IMM_ATOMIC_ALLOC: case OPCODE_IMM_ATOMIC_CONSUME:
+			case OPCODE_IMM_ATOMIC_IADD: case OPCODE_IMM_ATOMIC_AND: case OPCODE_IMM_ATOMIC_OR:
+			case OPCODE_IMM_ATOMIC_XOR: case OPCODE_IMM_ATOMIC_EXCH: case OPCODE_IMM_ATOMIC_CMP_EXCH:
+			case OPCODE_IMM_ATOMIC_IMAX: case OPCODE_IMM_ATOMIC_IMIN:
+			case OPCODE_IMM_ATOMIC_UMAX: case OPCODE_IMM_ATOMIC_UMIN:
+			case OPCODE_RESINFO: case OPCODE_BUFINFO:
+			case OPCODE_UADDC: case OPCODE_USUBB:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static bool isTwoDestOpcode(OPCODE_TYPE opcode)
+	{
+		switch (opcode)
+		{
+			case OPCODE_SINCOS: case OPCODE_IMUL: case OPCODE_UMUL: case OPCODE_UDIV:
+			case OPCODE_UADDC: case OPCODE_USUBB:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static bool isNonWritingOpcode(OPCODE_TYPE opcode)
+	{
+		switch (opcode)
+		{
+			case OPCODE_CUSTOMDATA: case OPCODE_NOP:
+			case OPCODE_IF: case OPCODE_ELSE: case OPCODE_ENDIF:
+			case OPCODE_SWITCH: case OPCODE_CASE: case OPCODE_DEFAULT: case OPCODE_ENDSWITCH:
+			case OPCODE_LOOP: case OPCODE_ENDLOOP:
+			case OPCODE_BREAK: case OPCODE_BREAKC: case OPCODE_CONTINUE: case OPCODE_CONTINUEC:
+			case OPCODE_RET: case OPCODE_RETC: case OPCODE_DISCARD:
+			case OPCODE_SYNC: case OPCODE_EMIT: case OPCODE_CUT: case OPCODE_EMITTHENCUT:
+			case OPCODE_STORE_UAV_TYPED: case OPCODE_STORE_RAW: case OPCODE_STORE_STRUCTURED:
+			case OPCODE_ATOMIC_AND: case OPCODE_ATOMIC_OR: case OPCODE_ATOMIC_XOR:
+			case OPCODE_ATOMIC_CMP_STORE: case OPCODE_ATOMIC_IADD:
+			case OPCODE_ATOMIC_IMAX: case OPCODE_ATOMIC_IMIN: case OPCODE_ATOMIC_UMAX: case OPCODE_ATOMIC_UMIN:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static void markOperandUsed(const Operand &op, uint8_t dstMask, vector<uint8_t> &used)
+	{
+		if (op.eType == OPERAND_TYPE_TEMP && op.ui32RegisterNumber < used.size())
+			used[op.ui32RegisterNumber] |= srcLaneMask(op, dstMask);
+		for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
+		{
+			if (op.psSubOperand[s] != nullptr)
+				markOperandUsed(*op.psSubOperand[s], 0xFu, used);
+		}
+	}
+
+	bool operandMayBeRaw(
+		const Shader *shader,
+		const Operand &op,
+		uint8_t dstMask,
+		const vector<uint8_t> &rawMask,
+		const set<pair<uint32_t, uint32_t>> &intCbufferSlots) const
+	{
+		switch (op.eType)
+		{
+			case OPERAND_TYPE_TEMP:
+				if (op.ui32RegisterNumber >= rawMask.size()) return true;
+				return (rawMask[op.ui32RegisterNumber] & srcLaneMask(op, dstMask)) != 0;
+			case OPERAND_TYPE_IMMEDIATE32:
+			{
+				if (op.iNumComponents == 1) return immediateLaneIsRaw(op, 0);
+				for (int b = 0; b < 4; ++b)
+				{
+					if (!(dstMask & (1u << b))) continue;
+					int lane = b;
+					if (op.eSelMode == OPERAND_4_COMPONENT_SELECT_1_MODE)
+						lane = static_cast<int>(op.aui32Swizzle[0] & 3u);
+					else if (op.eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE)
+						lane = static_cast<int>(op.aui32Swizzle[b] & 3u);
+					if (immediateLaneIsRaw(op, lane)) return true;
+				}
+				return false;
+			}
+			case OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER:
+				return mIntegerICB;
+			case OPERAND_TYPE_INPUT_THREAD_ID:
+			case OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+			case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
+			case OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+			case OPERAND_TYPE_INPUT_PRIMITIVEID:
+			case OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+			case OPERAND_TYPE_INPUT_COVERAGE_MASK:
+				return true;
+			case OPERAND_TYPE_INPUT:
+			{
+				if (!shader || !shader->sInfo || !shader->sInfo->psInputSignatures) return false;
+				const uint8_t readMask = srcLaneMask(op, dstMask);
+				for (uint32_t s = 0; s < shader->sInfo->ui32NumInputSignatures; ++s)
+				{
+					const auto &sig = shader->sInfo->psInputSignatures[s];
+					if (sig.ui32Register != op.ui32RegisterNumber) continue;
+					if ((sig.ui32Mask & readMask) == 0) continue;
+					if (sig.eComponentType != INOUT_COMPONENT_FLOAT32 || sig.eSystemValueType == NAME_IS_FRONT_FACE)
+						return true;
+				}
+				return false;
+			}
+			case OPERAND_TYPE_CONSTANT_BUFFER:
+			{
+				if (op.eIndexRep[1] != OPERAND_INDEX_IMMEDIATE32 || op.psSubOperand[1] != nullptr)
+					return true;
+				const uint32_t cbSlot = op.aui32ArraySizes[0];
+				const uint32_t vecIdx = op.aui32ArraySizes[1];
+				return intCbufferSlots.count(make_pair(cbSlot, vecIdx)) != 0;
+			}
+			case OPERAND_TYPE_INDEXABLE_TEMP:
+			case OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY:
+			case OPERAND_TYPE_RESOURCE:
+			case OPERAND_TYPE_UNORDERED_ACCESS_VIEW:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	bool isIntegerTextureOperand(const Instruction &inst) const
+	{
+		if (inst.ui32NumOperands < 1) return true;
+		const Operand &resOp = inst.asOperands[inst.ui32NumOperands - 1];
+		const bool uav = resOp.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW;
+		const auto &types = uav ? mUAVType : mTextureType;
+		auto it = types.find(static_cast<int>(resOp.ui32RegisterNumber));
+		if (it == types.end()) return true;
+		return integerTexture(it->second);
+	}
+
+	void AnalyzeTempRegisters(const Shader *shader, const vector<Instruction> &code)
+	{
+		wordTemps.clear();
+		movcNeedsBits.assign(code.size(), false);
+		const size_t n = code.size();
+		if (n == 0) return;
+
+		uint32_t numTemps = 0;
+		for (const auto &decl : shader->asPhase[MAIN_PHASE].ppsDecl[0])
+		{
+			if (decl.eOpcode == OPCODE_DCL_TEMPS && decl.value.ui32NumTemps > numTemps)
+				numTemps = decl.value.ui32NumTemps;
+		}
+		auto growForOperand = [&](const Operand &op) {
+			if (op.eType == OPERAND_TYPE_TEMP && op.ui32RegisterNumber + 1 > numTemps)
+				numTemps = op.ui32RegisterNumber + 1;
+			for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
+				if (op.psSubOperand[s] != nullptr && op.psSubOperand[s]->eType == OPERAND_TYPE_TEMP &&
+					op.psSubOperand[s]->ui32RegisterNumber + 1 > numTemps)
+					numTemps = op.psSubOperand[s]->ui32RegisterNumber + 1;
+		};
+		for (const auto &inst : code)
+			for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
+				growForOperand(inst.asOperands[k]);
+
+		// Pre-scan cbuffer vec4 slots that hold integers/bools (via reflection or usage).
+		set<pair<uint32_t, uint32_t>> intCbufferSlots;
+		if (shader->sInfo && shader->sInfo->psResourceBindings && shader->sInfo->psConstantBuffers)
+		{
+			for (uint32_t b = 0; b < shader->sInfo->ui32NumResourceBindings; ++b)
+			{
+				const auto &rb = shader->sInfo->psResourceBindings[b];
+				if (rb.eType != RTYPE_CBUFFER) continue;
+				for (uint32_t c = 0; c < shader->sInfo->ui32NumConstantBuffers; ++c)
+				{
+					const auto &cb = shader->sInfo->psConstantBuffers[c];
+					if (cb.Name != rb.Name) continue;
+					for (const auto &var : cb.asVars)
+					{
+						if (!varTypeContainsNonFloat(var.sType) || var.ui32Size == 0) continue;
+						const uint32_t firstVec = var.ui32StartOffset / 16u;
+						const uint32_t lastVec = (var.ui32StartOffset + var.ui32Size - 1u) / 16u;
+						for (uint32_t v = firstVec; v <= lastVec; ++v)
+							intCbufferSlots.insert(make_pair(rb.ui32BindPoint, v));
+					}
+					break;
+				}
+			}
+		}
 		for (const auto &inst : code)
 		{
-			switch (inst.eOpcode)
+			if (!isIntegerLikeOpcode(inst.eOpcode)) continue;
+			for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
 			{
-				case OPCODE_IF: case OPCODE_SWITCH: ++depth; break;
-				case OPCODE_ENDIF: case OPCODE_ENDSWITCH: --depth; break;
-				case OPCODE_IADD: case OPCODE_IMAD: case OPCODE_UMAD: case OPCODE_UMIN: case OPCODE_UMAX:
-				case OPCODE_AND: case OPCODE_OR: case OPCODE_XOR: case OPCODE_ISHL: case OPCODE_ISHR: case OPCODE_USHR:
-				case OPCODE_FTOI: case OPCODE_FTOU: case OPCODE_UBFE: case OPCODE_IBFE: case OPCODE_BFI:
-				case OPCODE_MOVC: case OPCODE_MOV:
-					// A sign mask is negative zero as a float. FXC can discard its use in a select,
-					// even when the selected value becomes a signed relative cbuffer offset.
-					if ((depth > 0 || (inst.eOpcode == OPCODE_AND && (hasSignMask(inst.asOperands[1]) || hasSignMask(inst.asOperands[2])))) &&
-						inst.asOperands[0].eType == OPERAND_TYPE_TEMP &&
-						(inst.eOpcode != OPCODE_MOV || hasSubnormalLiteral(inst.asOperands[1])))
-						wordTemps.insert(inst.asOperands[0].ui32RegisterNumber);
-					break;
-				default: break;
+				const Operand &op = inst.asOperands[k];
+				if (op.eType == OPERAND_TYPE_CONSTANT_BUFFER && op.eIndexRep[1] == OPERAND_INDEX_IMMEDIATE32)
+					intCbufferSlots.insert(make_pair(op.aui32ArraySizes[0], op.aui32ArraySizes[1]));
+			}
+		}
+
+		// Collect structured control-flow targets (for CFG liveness and forward merges).
+		struct BlockInfo
+		{
+			OPCODE_TYPE kind = OPCODE_NOP;
+			size_t start = 0;
+			size_t elseIdx = n;
+			size_t endIdx = n;
+			bool hasDefault = false;
+			vector<size_t> cases;
+			vector<size_t> breaks;
+			vector<size_t> continues;
+		};
+		vector<BlockInfo> blocks;
+		vector<size_t> blockStack;
+		vector<size_t> instBlock(n, n);
+		vector<size_t> enclosingLoop(n, n);
+		vector<size_t> loopStack;
+		vector<size_t> breakTargetStack;
+		for (size_t i = 0; i < n; ++i)
+		{
+			const auto op = code[i].eOpcode;
+			if (!loopStack.empty()) enclosingLoop[i] = loopStack.back();
+			if (op == OPCODE_IF || op == OPCODE_SWITCH || op == OPCODE_LOOP)
+			{
+				size_t id = blocks.size();
+				blocks.push_back({ op, i, n, n, false, {}, {}, {} });
+				instBlock[i] = id;
+				blockStack.push_back(id);
+				if (op == OPCODE_LOOP)
+				{
+					loopStack.push_back(id);
+					breakTargetStack.push_back(id);
+				}
+				else if (op == OPCODE_SWITCH)
+				{
+					breakTargetStack.push_back(id);
+				}
+			}
+			else if (op == OPCODE_ELSE && !blockStack.empty())
+			{
+				blocks[blockStack.back()].elseIdx = i;
+				instBlock[i] = blockStack.back();
+			}
+			else if ((op == OPCODE_CASE || op == OPCODE_DEFAULT) && !blockStack.empty())
+			{
+				for (auto it = blockStack.rbegin(); it != blockStack.rend(); ++it)
+				{
+					if (blocks[*it].kind == OPCODE_SWITCH)
+					{
+						blocks[*it].cases.push_back(i);
+						if (op == OPCODE_DEFAULT) blocks[*it].hasDefault = true;
+						instBlock[i] = *it;
+						break;
+					}
+				}
+			}
+			else if ((op == OPCODE_BREAK || op == OPCODE_BREAKC) && !breakTargetStack.empty())
+			{
+				blocks[breakTargetStack.back()].breaks.push_back(i);
+				instBlock[i] = breakTargetStack.back();
+			}
+			else if ((op == OPCODE_CONTINUE || op == OPCODE_CONTINUEC) && !loopStack.empty())
+			{
+				blocks[loopStack.back()].continues.push_back(i);
+				instBlock[i] = loopStack.back();
+			}
+			else if ((op == OPCODE_ENDIF || op == OPCODE_ENDSWITCH || op == OPCODE_ENDLOOP) && !blockStack.empty())
+			{
+				size_t id = blockStack.back();
+				blocks[id].endIdx = i;
+				instBlock[i] = id;
+				blockStack.pop_back();
+				if (op == OPCODE_ENDLOOP && !loopStack.empty())
+				{
+					loopStack.pop_back();
+					breakTargetStack.pop_back();
+				}
+				else if (op == OPCODE_ENDSWITCH && !breakTargetStack.empty())
+				{
+					breakTargetStack.pop_back();
+				}
+			}
+		}
+
+		// Build CFG successor list.
+		vector<vector<size_t>> succ(n);
+		for (size_t i = 0; i < n; ++i)
+		{
+			const auto op = code[i].eOpcode;
+			const size_t next = i + 1;
+			if (op == OPCODE_IF && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (next < n) succ[i].push_back(next);
+				if (b.elseIdx < n && b.elseIdx + 1 < n) succ[i].push_back(b.elseIdx + 1);
+				else if (b.endIdx < n) succ[i].push_back(b.endIdx);
+			}
+			else if (op == OPCODE_ELSE && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.endIdx < n) succ[i].push_back(b.endIdx);
+			}
+			else if (op == OPCODE_SWITCH && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				for (size_t c : b.cases)
+					if (c + 1 < n) succ[i].push_back(c + 1);
+				if (!b.hasDefault && b.endIdx < n) succ[i].push_back(b.endIdx);
+			}
+			else if (op == OPCODE_ENDLOOP && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.start + 1 < n) succ[i].push_back(b.start + 1);
+				if (next < n) succ[i].push_back(next);
+			}
+			else if (op == OPCODE_BREAK && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.endIdx + 1 < n) succ[i].push_back(b.endIdx + 1);
+			}
+			else if (op == OPCODE_BREAKC && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.endIdx + 1 < n) succ[i].push_back(b.endIdx + 1);
+				if (next < n) succ[i].push_back(next);
+			}
+			else if (op == OPCODE_CONTINUE && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.start + 1 < n) succ[i].push_back(b.start + 1);
+			}
+			else if (op == OPCODE_CONTINUEC && instBlock[i] < blocks.size())
+			{
+				const auto &b = blocks[instBlock[i]];
+				if (b.start + 1 < n) succ[i].push_back(b.start + 1);
+				if (next < n) succ[i].push_back(next);
+			}
+			else if (op == OPCODE_RET || op == OPCODE_DISCARD)
+			{
+				// Terminal (for OPCODE_DISCARD in PS, no fallthrough needed for liveness safety; keep RETC falling through).
+			}
+			else
+			{
+				if (next < n) succ[i].push_back(next);
+			}
+		}
+
+		// Compute per-instruction used and killed lane masks.
+		vector<vector<uint8_t>> used(n, vector<uint8_t>(numTemps, 0));
+		vector<vector<uint8_t>> killed(n, vector<uint8_t>(numTemps, 0));
+		for (size_t i = 0; i < n; ++i)
+		{
+			const auto &inst = code[i];
+			const auto op = inst.eOpcode;
+			if (op == OPCODE_CUSTOMDATA || op == OPCODE_NOP) continue;
+			if (isNonWritingOpcode(op))
+			{
+				for (uint32_t k = 0; k < inst.ui32NumOperands; ++k)
+					markOperandUsed(inst.asOperands[k], 0xFu, used[i]);
+				continue;
+			}
+			const uint32_t firstSrc = isTwoDestOpcode(op) ? 2u : 1u;
+			uint8_t dmask = 0xFu;
+			for (uint32_t d = 0; d < firstSrc && d < inst.ui32NumOperands; ++d)
+			{
+				const Operand &dst = inst.asOperands[d];
+				if (dst.eType == OPERAND_TYPE_TEMP && dst.ui32RegisterNumber < numTemps)
+				{
+					const uint8_t m = destLaneMask(dst);
+					killed[i][dst.ui32RegisterNumber] |= m;
+					if (d == 0) dmask = m;
+				}
+				// Dynamic index inside destination operand (e.g., o[r0.x], x0[r0.x]) is a read.
+				for (int s = 0; s < MAX_SUB_OPERANDS; ++s)
+					if (dst.psSubOperand[s] != nullptr)
+						markOperandUsed(*dst.psSubOperand[s], 0xFu, used[i]);
+			}
+			if (op == OPCODE_DP2) dmask = 0x3u;
+			else if (op == OPCODE_DP3) dmask = 0x7u;
+			else if (op == OPCODE_DP4) dmask = 0xFu;
+			for (uint32_t k = firstSrc; k < inst.ui32NumOperands; ++k)
+			{
+				const uint8_t maskForOp = (op == OPCODE_MOVC && k == 1) ? dmask : dmask;
+				markOperandUsed(inst.asOperands[k], maskForOp, used[i]);
+			}
+		}
+
+		// Backward liveness fixed point.
+		vector<vector<uint8_t>> liveBefore(n, vector<uint8_t>(numTemps, 0));
+		vector<vector<uint8_t>> liveAfter(n, vector<uint8_t>(numTemps, 0));
+		bool liveChanged = true;
+		for (int iter = 0; iter < 32 && liveChanged; ++iter)
+		{
+			liveChanged = false;
+			for (size_t i = n; i-- > 0;)
+			{
+				for (size_t s : succ[i])
+				{
+					for (uint32_t r = 0; r < numTemps; ++r)
+						liveAfter[i][r] |= liveBefore[s][r];
+				}
+				for (uint32_t r = 0; r < numTemps; ++r)
+				{
+					uint8_t nb = static_cast<uint8_t>((liveAfter[i][r] & ~killed[i][r]) | used[i][r]);
+					if (nb != liveBefore[i][r])
+					{
+						liveBefore[i][r] = nb;
+						liveChanged = true;
+					}
+				}
+			}
+		}
+
+		// Forward value-kind pass (iterated until loop headers converge).
+		vector<vector<uint8_t>> loopEntryRaw(blocks.size(), vector<uint8_t>(numTemps, 0));
+		vector<pair<uint32_t, uint32_t>> rawCopyEdges;
+		bool rawChanged = true;
+		for (int iter = 0; iter < 16 && rawChanged; ++iter)
+		{
+			rawChanged = false;
+			rawCopyEdges.clear();
+			vector<uint8_t> rawMask(numTemps, 0);
+
+			struct Frame
+			{
+				size_t blockId = 0;
+				vector<uint8_t> entryRaw;
+				vector<uint8_t> branchAccumRaw;
+				vector<uint8_t> writtenRaw;
+				bool hasElse = false;
+				bool hasExit = false;
+			};
+			vector<Frame> stack;
+
+			auto promoteMerge = [&](const vector<uint8_t> &mergedRaw, const vector<uint8_t> &writtenRaw, size_t atInst) {
+				for (uint32_t r = 0; r < numTemps; ++r)
+				{
+					if ((mergedRaw[r] & liveAfter[atInst][r] & writtenRaw[r]) != 0)
+						wordTemps.insert(r);
+				}
+			};
+			auto propagateWritten = [&](const vector<uint8_t> &childWritten) {
+				if (!stack.empty())
+				{
+					for (uint32_t r = 0; r < numTemps; ++r)
+						stack.back().writtenRaw[r] |= childWritten[r];
+				}
+			};
+
+			for (size_t i = 0; i < n; ++i)
+			{
+				const auto &inst = code[i];
+				const auto op = inst.eOpcode;
+
+				if (op == OPCODE_IF || op == OPCODE_SWITCH || op == OPCODE_LOOP)
+				{
+					size_t id = instBlock[i];
+					Frame f;
+					f.blockId = id;
+					f.entryRaw = rawMask;
+					f.branchAccumRaw.assign(numTemps, 0);
+					f.writtenRaw.assign(numTemps, 0);
+					if (op == OPCODE_LOOP && id < blocks.size())
+					{
+						for (uint32_t r = 0; r < numTemps; ++r)
+							rawMask[r] |= loopEntryRaw[id][r];
+						f.entryRaw = rawMask;
+					}
+					stack.push_back(std::move(f));
+					continue;
+				}
+				if (op == OPCODE_ELSE && !stack.empty())
+				{
+					Frame &f = stack.back();
+					f.hasElse = true;
+					f.branchAccumRaw = rawMask;
+					f.hasExit = true;
+					rawMask = f.entryRaw;
+					continue;
+				}
+				if ((op == OPCODE_CASE || op == OPCODE_DEFAULT) && !stack.empty())
+				{
+					for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+					{
+						if (it->blockId < blocks.size() && blocks[it->blockId].kind == OPCODE_SWITCH)
+						{
+							rawMask = it->entryRaw;
+							break;
+						}
+					}
+					continue;
+				}
+				if ((op == OPCODE_BREAK || op == OPCODE_BREAKC) && !stack.empty())
+				{
+					for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+					{
+						if (it->blockId < blocks.size() &&
+							(blocks[it->blockId].kind == OPCODE_SWITCH || blocks[it->blockId].kind == OPCODE_LOOP))
+						{
+							for (uint32_t r = 0; r < numTemps; ++r)
+								it->branchAccumRaw[r] |= rawMask[r];
+							it->hasExit = true;
+							break;
+						}
+					}
+					continue;
+				}
+				if ((op == OPCODE_CONTINUE || op == OPCODE_CONTINUEC) && !stack.empty())
+				{
+					for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+					{
+						if (it->blockId < blocks.size() && blocks[it->blockId].kind == OPCODE_LOOP)
+						{
+							for (uint32_t r = 0; r < numTemps; ++r)
+							{
+								uint8_t next = static_cast<uint8_t>(loopEntryRaw[it->blockId][r] | rawMask[r]);
+								if (next != loopEntryRaw[it->blockId][r])
+								{
+									loopEntryRaw[it->blockId][r] = next;
+									rawChanged = true;
+								}
+							}
+							break;
+						}
+					}
+					continue;
+				}
+				if (op == OPCODE_ENDIF && !stack.empty())
+				{
+					Frame f = std::move(stack.back());
+					stack.pop_back();
+					vector<uint8_t> merged(numTemps, 0);
+					for (uint32_t r = 0; r < numTemps; ++r)
+						merged[r] = static_cast<uint8_t>(rawMask[r] | (f.hasElse ? f.branchAccumRaw[r] : f.entryRaw[r]));
+					promoteMerge(merged, f.writtenRaw, i);
+					rawMask = std::move(merged);
+					propagateWritten(f.writtenRaw);
+					continue;
+				}
+				if (op == OPCODE_ENDSWITCH && !stack.empty())
+				{
+					Frame f = std::move(stack.back());
+					stack.pop_back();
+					const bool hasDefault = f.blockId < blocks.size() && blocks[f.blockId].hasDefault;
+					vector<uint8_t> merged(numTemps, 0);
+					for (uint32_t r = 0; r < numTemps; ++r)
+						merged[r] = static_cast<uint8_t>(rawMask[r] | (f.hasExit ? f.branchAccumRaw[r] : 0u) | (hasDefault ? 0u : f.entryRaw[r]));
+					promoteMerge(merged, f.writtenRaw, i);
+					rawMask = std::move(merged);
+					propagateWritten(f.writtenRaw);
+					continue;
+				}
+				if (op == OPCODE_ENDLOOP && !stack.empty())
+				{
+					Frame f = std::move(stack.back());
+					stack.pop_back();
+					if (f.blockId < blocks.size())
+					{
+						for (uint32_t r = 0; r < numTemps; ++r)
+						{
+							uint8_t next = static_cast<uint8_t>(loopEntryRaw[f.blockId][r] | rawMask[r]);
+							if (next != loopEntryRaw[f.blockId][r])
+							{
+								loopEntryRaw[f.blockId][r] = next;
+								rawChanged = true;
+							}
+						}
+					}
+					vector<uint8_t> merged(numTemps, 0);
+					for (uint32_t r = 0; r < numTemps; ++r)
+						merged[r] = static_cast<uint8_t>(rawMask[r] | f.entryRaw[r] | (f.hasExit ? f.branchAccumRaw[r] : 0u));
+					for (uint32_t r = 0; r < numTemps; ++r)
+					{
+						uint8_t live = liveAfter[i][r];
+						if (f.blockId < blocks.size() && blocks[f.blockId].start + 1 < n)
+							live |= liveBefore[blocks[f.blockId].start + 1][r];
+						if ((merged[r] & f.writtenRaw[r] & live) != 0)
+							wordTemps.insert(r);
+					}
+					rawMask = std::move(merged);
+					propagateWritten(f.writtenRaw);
+					continue;
+				}
+
+				// Preserve FXC sign-mask workaround even outside branches.
+				if (op == OPCODE_AND && inst.ui32NumOperands >= 3 && inst.asOperands[0].eType == OPERAND_TYPE_TEMP &&
+					(hasSignMask(inst.asOperands[1]) || hasSignMask(inst.asOperands[2])))
+				{
+					wordTemps.insert(inst.asOperands[0].ui32RegisterNumber);
+				}
+
+				if (isNonWritingOpcode(op) || inst.ui32NumOperands == 0) continue;
+
+				const uint32_t firstSrc = isTwoDestOpcode(op) ? 2u : 1u;
+				auto setDstKind = [&](uint32_t dstIdx, bool isRaw) {
+					if (dstIdx >= inst.ui32NumOperands) return;
+					const Operand &dst = inst.asOperands[dstIdx];
+					if (dst.eType != OPERAND_TYPE_TEMP || dst.ui32RegisterNumber >= numTemps) return;
+					const uint8_t m = destLaneMask(dst);
+					if (isRaw)
+					{
+						rawMask[dst.ui32RegisterNumber] |= m;
+						for (auto &f : stack)
+							f.writtenRaw[dst.ui32RegisterNumber] |= m;
+					}
+					else
+					{
+						rawMask[dst.ui32RegisterNumber] &= static_cast<uint8_t>(~m);
+					}
+				};
+
+				if (inst.bSaturate || isAlwaysFloatOpcode(op))
+				{
+					for (uint32_t d = 0; d < firstSrc; ++d) setDstKind(d, false);
+				}
+				else if (isAlwaysRawOpcode(op))
+				{
+					for (uint32_t d = 0; d < firstSrc; ++d) setDstKind(d, true);
+				}
+				else if (op == OPCODE_LD || op == OPCODE_LD_MS || op == OPCODE_LD_UAV_TYPED)
+				{
+					setDstKind(0, isIntegerTextureOperand(inst));
+				}
+				else if (op == OPCODE_MOV && inst.ui32NumOperands >= 2)
+				{
+					const uint8_t dmask = destLaneMask(inst.asOperands[0]);
+					const bool raw = operandMayBeRaw(shader, inst.asOperands[1], dmask, rawMask, intCbufferSlots);
+					if (raw && inst.asOperands[0].eType == OPERAND_TYPE_TEMP && inst.asOperands[1].eType == OPERAND_TYPE_TEMP)
+						rawCopyEdges.push_back(make_pair(inst.asOperands[0].ui32RegisterNumber, inst.asOperands[1].ui32RegisterNumber));
+					setDstKind(0, raw);
+				}
+				else if (op == OPCODE_MOVC && inst.ui32NumOperands >= 4)
+				{
+					const uint8_t dmask = destLaneMask(inst.asOperands[0]);
+					const bool raw2 = operandMayBeRaw(shader, inst.asOperands[2], dmask, rawMask, intCbufferSlots);
+					const bool raw3 = operandMayBeRaw(shader, inst.asOperands[3], dmask, rawMask, intCbufferSlots);
+					if (inst.asOperands[0].eType == OPERAND_TYPE_TEMP)
+					{
+						if (raw2 && inst.asOperands[2].eType == OPERAND_TYPE_TEMP)
+							rawCopyEdges.push_back(make_pair(inst.asOperands[0].ui32RegisterNumber, inst.asOperands[2].ui32RegisterNumber));
+						if (raw3 && inst.asOperands[3].eType == OPERAND_TYPE_TEMP)
+							rawCopyEdges.push_back(make_pair(inst.asOperands[0].ui32RegisterNumber, inst.asOperands[3].ui32RegisterNumber));
+					}
+					const bool raw = raw2 || raw3;
+					if (raw) movcNeedsBits[i] = true;
+					setDstKind(0, raw);
+				}
+				else
+				{
+					for (uint32_t d = 0; d < firstSrc; ++d) setDstKind(d, true);
+				}
+			}
+		}
+
+		// If a raw/integer copy feeds a wordTemp register, keep the source temp raw too
+		// so FXC never flushes a small integer through a float temporary at the copy boundary.
+		bool edgeChanged = true;
+		while (edgeChanged)
+		{
+			edgeChanged = false;
+			for (const auto &edge : rawCopyEdges)
+			{
+				if (wordTemps.count(edge.first) && wordTemps.insert(edge.second).second)
+					edgeChanged = true;
 			}
 		}
 	}
@@ -4457,7 +5252,7 @@ public:
 
 		vector<Instruction> *instructions = &shader->asPhase[MAIN_PHASE].ppsInst[0];
 		size_t inst_count = instructions->size();
-		if (!shader->dx9Shader) FindWordTemps(*instructions);
+		if (!shader->dx9Shader) AnalyzeTempRegisters(shader, *instructions);
 		bool readUAV = false;
 		size_t splitStore = 0;
 
@@ -5075,6 +5870,7 @@ public:
 				// Only fold AND into a select while the preceding comparison still defines the mask.
 				if (instr->eOpcode != OPCODE_AND)
 					mBooleanRegisters.clear();
+				currentInstIndex = iNr;
 				switch (instr->eOpcode)
 				{
 
@@ -5105,7 +5901,7 @@ public:
 							removeBoolean(op1);
 							break;
 						}
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), ci(op2).c_str());
 						else
@@ -5174,8 +5970,8 @@ public:
 
 					case OPCODE_MUL:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						mMulOperand = op3; mMulOperand2 = op2; mMulTarget = op1;
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = %s * %s;\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
@@ -5246,8 +6042,8 @@ public:
 
 					case OPCODE_DIV:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = %s / %s;\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
 						else
@@ -5326,8 +6122,8 @@ public:
 						}
 
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						if (!instr->bSaturate) {
 							// Reverting the DX9 port changes and going back to
 							// the original opcode order here, since they
@@ -5355,8 +6151,8 @@ public:
 						//  mul r0.xyz, r0.xxxx, r1.xzwx
 					case OPCODE_IADD:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s + %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5376,13 +6172,13 @@ public:
 						remapTarget(op1);
 						strcpy(op12, op2);
 						strcpy(op13, op3);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						if ((isBoolean(op2) && instr->asOperands[2].eType == OPERAND_TYPE_IMMEDIATE32 && !hasSubnormalLiteral(instr->asOperands[2]) && !hasSignMask(instr->asOperands[2])) ||
 							(isBoolean(op3) && instr->asOperands[1].eType == OPERAND_TYPE_IMMEDIATE32 && !hasSubnormalLiteral(instr->asOperands[1]) && !hasSignMask(instr->asOperands[1])))
 						{
-							applySwizzle(op1, fixImm(op12, instr->asOperands[1]));
-							applySwizzle(op1, fixImm(op13, instr->asOperands[2]));
+							applySwizzle(op1, fixImm(op12, instr->asOperands[1]), false, true);
+							applySwizzle(op1, fixImm(op13, instr->asOperands[2]), false, true);
 							char *cmp = isBoolean(op2) ? op12 : op13;
 							char *arg = isBoolean(op2) ? op13 : op12;
 							sprintf(buffer, "  %s = asuint(%s) ? %s : 0.0;\n", writeTarget(op1), ci(cmp).c_str(), ci(arg).c_str());
@@ -5398,16 +6194,16 @@ public:
 
 					case OPCODE_OR:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s | %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
 						appendOutput(buffer);
 						break;
 
 					case OPCODE_XOR:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s ^ %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
 						appendOutput(buffer);
 						break;
@@ -5419,8 +6215,8 @@ public:
 						// So, we need op2 as the Shift-Expression, op3 as the # of bits to shift.
 					case OPCODE_ISHR:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s >> %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5428,8 +6224,8 @@ public:
 
 					case OPCODE_ISHL:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s << %s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5439,8 +6235,8 @@ public:
 						// But this code was still backwards.
 					case OPCODE_USHR:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s >> %s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str(), ci(convertToUInt(op3)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5623,8 +6419,8 @@ public:
 						// recompile comes out identical.
 					case OPCODE_MIN:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = min(%s, %s);\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
 						else
@@ -5636,8 +6432,8 @@ public:
 						// Missing opcode for UMin, used in Dragon Age
 					case OPCODE_UMIN:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(min(%s, %s));\n", writeTarget(op1), ci(convertToUInt(op3)).c_str(), ci(convertToUInt(op2)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5646,8 +6442,8 @@ public:
 						// Missing opcode for UMax, used in Witcher3
 					case OPCODE_UMAX:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(max(%s, %s));\n", writeTarget(op1), ci(convertToUInt(op3)).c_str(), ci(convertToUInt(op2)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -5821,8 +6617,8 @@ public:
 						}
 
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = max(%s, %s);\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
 						else
@@ -5833,8 +6629,8 @@ public:
 					}
 					case OPCODE_IMIN:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = asfloatbits(min(%s, %s));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
 						else
@@ -5844,8 +6640,8 @@ public:
 						break;
 					case OPCODE_IMAX:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						if (!instr->bSaturate)
 							sprintf(buffer, "  %s = asfloatbits(max(%s, %s));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
 						else
@@ -5856,9 +6652,9 @@ public:
 
 					case OPCODE_MAD:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
-						applySwizzle(op1, fixImm(op4, instr->asOperands[3]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
+						applySwizzle(op1, fixImm(op4, instr->asOperands[3]), false, true);
 						// Check for operation reorder.
 						/*
 						if (mLastStatement && mLastStatement->eOpcode == OPCODE_MUL && strstr(op4, mMulTarget.c_str()) &&
@@ -5876,18 +6672,18 @@ public:
 
 					case OPCODE_IMAD:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
-						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
+						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s * %s + %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str(), ci(convertToInt(op4)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_UMAD:
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
-						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true);
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
+						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true, true);
 						sprintf(buffer, "  %s = asfloatbits(%s * %s + %s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str(), ci(convertToUInt(op3)).c_str(), ci(convertToUInt(op4)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -6196,10 +6992,10 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
 						convertToUInt(op2);
-						// A register can contain a small integer even when both literals look like floats.
-						const bool integer = !instr->bSaturate;
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2], integer), integer);
-						applySwizzle(op1, fixImm(op4, instr->asOperands[3], integer), integer);
+						// Only preserve raw bits when a selected operand may hold an integer, subnormal, or sign mask.
+						const bool integer = !instr->bSaturate && (currentInstIndex < movcNeedsBits.size() ? movcNeedsBits[currentInstIndex] : true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], integer), integer, true);
+						applySwizzle(op1, fixImm(op4, instr->asOperands[3], integer), integer, true);
 						if (integer)
 						{
 							auto bits = [&](char *value, const Operand &operand) {
@@ -6209,6 +7005,8 @@ public:
 							sprintf(buffer, "  %s = asfloatbits(%s ? %s : %s);\n", writeTarget(op1), ci(op2).c_str(),
 								bits(op3, instr->asOperands[2]).c_str(), bits(op4, instr->asOperands[3]).c_str());
 						}
+						else if (!instr->bSaturate)
+							sprintf(buffer, "  %s = %s ? %s : %s;\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str(), ci(op4).c_str());
 						else
 							sprintf(buffer, "  %s = saturate(%s ? %s : %s);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str(), ci(op4).c_str());
 						appendOutput(buffer);
@@ -6237,8 +7035,8 @@ public:
 					case OPCODE_NE:
 					{
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						sprintf(buffer, "  %s = asfloat(cmp(%s != %s) ? ~0u : 0u);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
 						appendOutput(buffer);
 						addBoolean(op1);
@@ -6257,8 +7055,8 @@ public:
 					case OPCODE_EQ:
 					{
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						sprintf(buffer, "  %s = asfloat(cmp(%s == %s) ? ~0u : 0u);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
 						appendOutput(buffer);
 						addBoolean(op1);
@@ -6277,8 +7075,8 @@ public:
 					case OPCODE_LT:
 					{
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						sprintf(buffer, "  %s = asfloat(cmp(%s < %s) ? ~0u : 0u);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
 						appendOutput(buffer);
 						addBoolean(op1);
@@ -6307,8 +7105,8 @@ public:
 					case OPCODE_GE:
 					{
 						remapTarget(op1);
-						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
+						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						sprintf(buffer, "  %s = asfloat(cmp(%s >= %s) ? ~0u : 0u);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
 						appendOutput(buffer);
 						addBoolean(op1);
@@ -6513,7 +7311,8 @@ public:
 						string args = (compare ? mSamplerComparisonNames : mSamplerNames)[sampler];
 						args += ", " + textureOperand(op2, instr->asOperands[1], textureMask(type));
 						string method = "Sample";
-						switch (instr->eOpcode)
+						currentInstIndex = iNr;
+				switch (instr->eOpcode)
 						{
 							case OPCODE_SAMPLE_L: method = "SampleLevel"; break;
 							case OPCODE_SAMPLE_B: method = "SampleBias"; break;

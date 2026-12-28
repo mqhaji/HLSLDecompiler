@@ -136,4 +136,36 @@ void wordcopy(uint index : SV_GroupIndex)
         sum += countbits(words[i]);
     flags.Store(256 + index * 4, sum);
 }
+
+RWTexture3D<float4> lutOut : register(u1);
+cbuffer CleanParams : register(b2)
+{
+    uint cleanFlags;
+    float3 cleanTint;
+};
+
+float4 cleanBranch(float4 v : TEXCOORD0) : SV_Target
+{
+    float3 c = v.xyz * 0.03125;
+    [branch] if (cleanFlags & 1u)
+    {
+        float3 lo = c * 12.92;
+        float3 hi = 1.055 * pow(abs(c), 0.41666666) - 0.055;
+        c = c <= 0.0031308 ? lo : hi;
+    }
+    return float4(c * cleanTint, 1.0);
+}
+
+[numthreads(4, 4, 1)]
+void cleanThreadId(uint3 tid : SV_DispatchThreadID)
+{
+    float3 val = tid * 0.03125;
+    [branch] if (cleanFlags != 0u)
+    {
+        int idx = (int)(val.x * 3.0);
+        static const float kTable[4] = { 0.1, 0.25, 0.5, 0.9 };
+        val.x = kTable[idx];
+    }
+    lutOut[tid] = float4(val, 1.0);
+}
 #endif

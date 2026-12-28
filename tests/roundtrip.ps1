@@ -32,7 +32,9 @@ $cases = @(
     @("ps_5_0", "packedPS"),
     @("ps_5_1", "table"),
     @("cs_5_1", "minPrecisionAbs"),
-    @("cs_5_0", "wordcopy")
+    @("cs_5_0", "wordcopy"),
+    @("ps_5_0", "cleanBranch"),
+    @("cs_5_0", "cleanThreadId")
 )
 foreach ($case in $cases) {
     $profile, $entry = $case
@@ -90,6 +92,17 @@ foreach ($case in $cases) {
         }
         if ($entry -eq "table" -and ($hlsl -notmatch 'NonUniformResourceIndex' -or $hlsl -notmatch '\[3\] : register\(b2, space1\)')) {
             throw "Lost a descriptor index or binding in $file"
+        }
+        if ($entry -eq "cleanBranch") {
+            if ($hlsl -match '\buint4\s+r') { throw "Over-promoted float branch temp to uint4 in $file" }
+            if ($hlsl -match 'asfloatbits\(\s*asuint\(') { throw "Wrapped float movc in asfloatbits in $file" }
+            if ($hlsl -match 'float3\(0\.03125,0\.03125,0\.03125\)') { throw "Failed to collapse scalar broadcast literal in $file" }
+        }
+        if ($entry -eq "cleanThreadId") {
+            if ($hlsl -notmatch 'uint3\s+\w+\s*:\s*SV_DispatchThreadID') { throw "Did not emit native uint3 SV_DispatchThreadID in $file" }
+            if ($hlsl -match 'in_vThreadID|float3\s+vThreadID\s*=\s*asfloatbits') { throw "Wrapped SV_DispatchThreadID in asfloatbits in $file" }
+            if ($hlsl -match '\buint4\s+r') { throw "Over-promoted block-local integer index temp to uint4 in $file" }
+            if ($hlsl -match 'float3\(0\.03125,0\.03125,0\.03125\)') { throw "Failed to collapse scalar broadcast literal in $file" }
         }
     }
 }
