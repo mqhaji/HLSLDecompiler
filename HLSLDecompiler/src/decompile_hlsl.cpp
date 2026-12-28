@@ -5239,6 +5239,18 @@ public:
 				value = "asuint((float" + suffix + ")(" + value + "))";
 			line.replace(assignment, end - assignment, value);
 		}
+		else
+		{
+			// A plain copy from a word temp to a float temp must not pass through raw asfloat(),
+			// or FXC flushes small integers (e.g. dynamic cbuffer/array indices) to zero.
+			size_t eq = line.find(" = asfloat(");
+			size_t semi = line.rfind(';');
+			if (eq != string::npos && semi != string::npos && eq + 11 < line.size() && line[eq + 11] == 'r')
+			{
+				if (ClosingParen(line, eq + 10) == semi - 1)
+					line.replace(eq + 3, 8, "asfloatbits(");
+			}
+		}
 		return line;
 	}
 
