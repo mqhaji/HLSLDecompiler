@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d11.h>
 #include <d3d12shader.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
@@ -1032,6 +1033,7 @@ struct WorkerCtx {
   uint32_t samplerInc = 0;
   uint32_t rtvInc = 0;
   uint32_t dsvInc = 0;
+  bool useHardware = false;
 
   ~WorkerCtx() {
     if (fenceEvent) CloseHandle(fenceEvent);
@@ -1703,6 +1705,390 @@ static std::string GenerateCompanionDS(const ShaderMeta& meta) {
 }
 
 // -----------------------------------------------------------------------------
+// D3D11 Dynamic Shader Linkage (IFCE) Verification
+// -----------------------------------------------------------------------------
+
+struct IfceClassType {
+  std::string name;
+  uint16_t id = 0;
+  uint16_t cbStride = 0;
+};
+
+struct IfceClassInstance {
+  std::string name;
+  uint16_t typeId = 0;
+  uint16_t cbSlot = 0;
+  uint16_t cbOffset = 0;
+};
+
+struct IfceInfo {
+  bool valid = false;
+  uint32_t slotCount = 0;
+  std::vector<IfceClassType> classTypes;
+  std::vector<IfceClassInstance> classInstances;
+  std::vector<std::vector<std::pair<uint16_t, uint32_t>>> slotOptions;
+};
+
+static bool FindDxbcChunk(const std::vector<uint8_t>& dxbc, const char tag[4], size_t& outOffset, size_t& outSize) {
+  if (dxbc.size() < 32) return false;
+  if (std::memcmp(dxbc.data(), "DXBC", 4) != 0) return false;
+  uint32_t count = 0;
+  std::memcpy(&count, dxbc.data() + 28, 4);
+  if (32 + size_t(count) * 4 > dxbc.size()) return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t off = 0;
+    std::memcpy(&off, dxbc.data() + 32 + i * 4, 4);
+    if (size_t(off) + 8 > dxbc.size()) continue;
+    if (std::memcmp(dxbc.data() + off, tag, 4) == 0) {
+      uint32_t sz = 0;
+      std::memcpy(&sz, dxbc.data() + off + 4, 4);
+      if (size_t(off) + 8 + sz > dxbc.size()) return false;
+      outOffset = size_t(off) + 8;
+      outSize = sz;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool HasIfceChunk(const std::vector<uint8_t>& dxbc) {
+  size_t off = 0, sz = 0;
+  return FindDxbcChunk(dxbc, "IFCE", off, sz);
+}
+
+static IfceInfo ParseIfceChunk(const std::vector<uint8_t>& dxbc) {
+  IfceInfo info;
+  size_t base = 0, sz = 0;
+  if (!FindDxbcChunk(dxbc, "IFCE", base, sz) || sz < 28) return info;
+  const uint8_t* p = dxbc.data() + base;
+  auto rd32 = [&](size_t o) -> uint32_t {
+    uint32_t v = 0;
+    if (o + 4 <= sz) std::memcpy(&v, p + o, 4);
+    return v;
+  };
+  auto rd16 = [&](size_t o) -> uint16_t {
+    uint16_t v = 0;
+    if (o + 2 <= sz) std::memcpy(&v, p + o, 2);
+    return v;
+  };
+  auto rdStr = [&](size_t o) -> std::string {
+    if (o >= sz) return {};
+    size_t end = o;
+    while (end < sz && p[end] != 0) ++end;
+    return std::string(reinterpret_cast<const char*>(p + o), end - o);
+  };
+
+  const uint32_t instCount = rd32(0);
+  const uint32_t typeCount = rd32(4);
+  const uint32_t recCount = rd32(8);
+  const uint32_t slotCount = rd32(12);
+  const uint32_t instOff = rd32(16);
+  const uint32_t typeOff = rd32(20);
+  const uint32_t slotOff = rd32(24);
+  info.slotCount = slotCount;
+
+  info.classTypes.resize(typeCount);
+  for (uint32_t i = 0; i < typeCount; ++i) {
+    const size_t o = size_t(typeOff) + size_t(i) * 12;
+    if (o + 12 > sz) return info;
+    info.classTypes[i].name = rdStr(rd32(o));
+    info.classTypes[i].id = uint16_t(i);
+    info.classTypes[i].cbStride = rd16(o + 6);
+  }
+
+  info.classInstances.resize(instCount);
+  for (uint32_t i = 0; i < instCount; ++i) {
+    const size_t o = size_t(instOff) + size_t(i) * 16;
+    if (o + 16 > sz) return info;
+    info.classInstances[i].name = rdStr(rd32(o));
+    info.classInstances[i].typeId = rd16(o + 4);
+    info.classInstances[i].cbSlot = rd16(o + 8);
+    info.classInstances[i].cbOffset = rd16(o + 10);
+  }
+
+  info.slotOptions.resize(slotCount);
+  uint32_t startSlot = 0;
+  for (uint32_t r = 0; r < recCount; ++r) {
+    const size_t o = size_t(slotOff) + size_t(r) * 16;
+    if (o + 16 > sz) return info;
+    const uint32_t span = rd32(o);
+    const uint32_t count = rd32(o + 4);
+    const uint32_t typeIdOff = rd32(o + 8);
+    const uint32_t tableIdOff = rd32(o + 12);
+    std::vector<std::pair<uint16_t, uint32_t>> opts;
+    for (uint32_t k = 0; k < count; ++k) {
+      opts.push_back({rd16(size_t(typeIdOff) + size_t(k) * 2), rd32(size_t(tableIdOff) + size_t(k) * 4)});
+    }
+    for (uint32_t s = 0; s < span && startSlot + s < slotCount; ++s) {
+      info.slotOptions[startSlot + s] = opts;
+    }
+    startSlot += span;
+  }
+  info.valid = true;
+  return info;
+}
+
+static CompareResult VerifyD3D11InterfacePair(const std::vector<uint8_t>& origBc, const std::vector<uint8_t>& newBc,
+                                              const ShaderMeta& meta, int trials, uint32_t maxUlp,
+                                              uint32_t refactorUlp, bool useHardware, bool verbose) {
+  CompareResult overall;
+  const IfceInfo origIfce = ParseIfceChunk(origBc);
+  if (!origIfce.valid || origIfce.slotCount == 0) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "invalid or empty IFCE chunk";
+    return overall;
+  }
+  if (meta.stage != ShaderStage::PS) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "D3D11 IFCE verification only implemented for PS";
+    return overall;
+  }
+
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+  HRESULT hr = D3D11CreateDevice(nullptr, useHardware ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP,
+                                 nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+  if (FAILED(hr)) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "D3D11CreateDevice " + FormatHR(hr);
+    return overall;
+  }
+
+  ComPtr<ID3D11ClassLinkage> origLinkage, newLinkage;
+  if (FAILED(dev->CreateClassLinkage(&origLinkage)) || FAILED(dev->CreateClassLinkage(&newLinkage))) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "CreateClassLinkage failed";
+    return overall;
+  }
+
+  ComPtr<ID3D11PixelShader> origPS, newPS;
+  hr = dev->CreatePixelShader(origBc.data(), origBc.size(), origLinkage.Get(), &origPS);
+  if (FAILED(hr)) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "CreatePixelShader orig " + FormatHR(hr);
+    return overall;
+  }
+  hr = dev->CreatePixelShader(newBc.data(), newBc.size(), newLinkage.Get(), &newPS);
+  if (FAILED(hr)) {
+    overall.status = CompareResult::FAIL;
+    overall.detail = "CreatePixelShader new " + FormatHR(hr);
+    return overall;
+  }
+
+  std::string vsSrc = GeneratePassthroughVS(meta.inputs, false);
+  ComPtr<ID3DBlob> vsBlob, errBlob;
+  {
+    std::lock_guard<std::mutex> lk(gCompilerMtx);
+    hr = D3DCompile(vsSrc.c_str(), vsSrc.size(), "ifcevs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob);
+  }
+  if (FAILED(hr)) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "compile D3D11 passthrough VS failed";
+    return overall;
+  }
+  ComPtr<ID3D11VertexShader> vs;
+  if (FAILED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs))) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "CreateVertexShader failed";
+    return overall;
+  }
+
+  constexpr UINT W = 16, H = 16;
+  D3D11_TEXTURE2D_DESC rtd = {};
+  rtd.Width = W; rtd.Height = H; rtd.MipLevels = 1; rtd.ArraySize = 1;
+  rtd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; rtd.SampleDesc.Count = 1;
+  rtd.Usage = D3D11_USAGE_DEFAULT; rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> rtTex, stOrig, stNew;
+  ComPtr<ID3D11RenderTargetView> rtv;
+  if (FAILED(dev->CreateTexture2D(&rtd, nullptr, &rtTex)) || FAILED(dev->CreateRenderTargetView(rtTex.Get(), nullptr, &rtv))) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "Create RTV failed";
+    return overall;
+  }
+  D3D11_TEXTURE2D_DESC stdsc = rtd;
+  stdsc.Usage = D3D11_USAGE_STAGING; stdsc.BindFlags = 0; stdsc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(dev->CreateTexture2D(&stdsc, nullptr, &stOrig)) || FAILED(dev->CreateTexture2D(&stdsc, nullptr, &stNew))) {
+    overall.status = CompareResult::SKIP;
+    overall.detail = "Create staging RT failed";
+    return overall;
+  }
+
+  UINT maxSrv = 0, maxSamp = 0, maxCb = 0;
+  for (const auto& kv : meta.bindings) {
+    const auto& b = kv.second;
+    if (b.kind == BindingKind::SRV) maxSrv = std::max(maxSrv, b.bindPoint + std::max(1u, b.bindCount));
+    else if (b.kind == BindingKind::Sampler) maxSamp = std::max(maxSamp, b.bindPoint + std::max(1u, b.bindCount));
+    else if (b.kind == BindingKind::CBV) maxCb = std::max(maxCb, b.bindPoint + std::max(1u, b.bindCount));
+  }
+
+  std::vector<ComPtr<ID3D11ShaderResourceView>> srvs(maxSrv);
+  for (UINT i = 0; i < maxSrv; ++i) {
+    std::vector<uint8_t> texels;
+    FillTexelData(texels, DXGI_FORMAT_R32G32B32A32_FLOAT, W * H, 0x1100ULL + i * 131ULL);
+    D3D11_TEXTURE2D_DESC td = rtd;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {texels.data(), W * 16, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(dev->CreateTexture2D(&td, &init, &tex)) || FAILED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srvs[i]))) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "Create D3D11 SRV failed";
+      return overall;
+    }
+  }
+  std::vector<ID3D11ShaderResourceView*> srvPtrs(maxSrv);
+  for (UINT i = 0; i < maxSrv; ++i) srvPtrs[i] = srvs[i].Get();
+
+  std::vector<ComPtr<ID3D11SamplerState>> samps(maxSamp);
+  std::vector<ID3D11SamplerState*> sampPtrs(maxSamp);
+  for (UINT i = 0; i < maxSamp; ++i) {
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(dev->CreateSamplerState(&sd, &samps[i]))) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "CreateSamplerState failed";
+      return overall;
+    }
+    sampPtrs[i] = samps[i].Get();
+  }
+
+  std::vector<ComPtr<ID3D11Buffer>> cbs(maxCb);
+  std::vector<ID3D11Buffer*> cbPtrs(maxCb);
+  std::vector<UINT> cbSizes(maxCb, 64);
+  for (const auto& kv : meta.bindings) {
+    const auto& b = kv.second;
+    if (b.kind == BindingKind::CBV && b.bindPoint < maxCb)
+      cbSizes[b.bindPoint] = std::max<UINT>(cbSizes[b.bindPoint], static_cast<UINT>(AlignUp(std::max<UINT>(64, b.cbByteSize), 16)));
+  }
+  for (UINT i = 0; i < maxCb; ++i) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = cbSizes[i];
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &cbs[i]))) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "CreateBuffer CB failed";
+      return overall;
+    }
+    cbPtrs[i] = cbs[i].Get();
+  }
+
+  D3D11_VIEWPORT vp = {0, 0, float(W), float(H), 0, 1};
+  ctx->RSSetViewports(1, &vp);
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  ctx->IASetInputLayout(nullptr);
+  ctx->VSSetShader(vs.Get(), nullptr, 0);
+  ID3D11RenderTargetView* rtvPtr = rtv.Get();
+  ctx->OMSetRenderTargets(1, &rtvPtr, nullptr);
+  if (maxSrv) ctx->PSSetShaderResources(0, maxSrv, srvPtrs.data());
+  if (maxSamp) ctx->PSSetSamplers(0, maxSamp, sampPtrs.data());
+  if (maxCb) ctx->PSSetConstantBuffers(0, maxCb, cbPtrs.data());
+
+  const uint32_t effMaxUlp = meta.refactoringAllowed ? std::max(maxUlp, refactorUlp) : maxUlp;
+  const int effTrials = std::max(trials, 2);
+  for (int t = 0; t < effTrials; ++t) {
+    uint64_t s = 0x51F0ULL + uint64_t(t) * 9973ULL;
+    for (UINT i = 0; i < maxCb; ++i) {
+      std::vector<uint8_t> data(cbSizes[i], 0);
+      for (size_t off = 0; off + 4 <= data.size(); off += 4) {
+        float fv = MakeSafeFloat(s, t);
+        std::memcpy(data.data() + off, &fv, 4);
+      }
+      if (i == 0 && data.size() >= 64) {
+        uint32_t idx = uint32_t(t & 1);
+        std::memcpy(data.data() + 48, &idx, 4);
+      }
+      ctx->UpdateSubresource(cbs[i].Get(), 0, nullptr, data.data(), 0, 0);
+    }
+
+    std::vector<ComPtr<ID3D11ClassInstance>> origInsts(origIfce.slotCount), newInsts(origIfce.slotCount);
+    std::vector<ID3D11ClassInstance*> origInstPtrs(origIfce.slotCount), newInstPtrs(origIfce.slotCount);
+    for (uint32_t slot = 0; slot < origIfce.slotCount; ++slot) {
+      const auto& opts = origIfce.slotOptions[slot];
+      if (opts.empty()) {
+        overall.status = CompareResult::SKIP;
+        overall.detail = "empty IFCE slot options";
+        return overall;
+      }
+      const auto pick = opts[(size_t(t) + size_t(slot)) % opts.size()];
+      const uint16_t origTypeId = pick.first;
+      const uint32_t origTableId = pick.second;
+      if (origTypeId >= origIfce.classTypes.size()) {
+        overall.status = CompareResult::SKIP;
+        overall.detail = "IFCE typeId out of range";
+        return overall;
+      }
+      UINT cbSlot = 0, cbOff = 0;
+      if (origIfce.classTypes[origTypeId].cbStride > 0) {
+        for (const auto& ci : origIfce.classInstances) {
+          if (ci.typeId == origTypeId && ci.cbSlot != 0xFFFFu && ci.cbOffset != 0xFFFFu) {
+            cbSlot = ci.cbSlot;
+            cbOff = ci.cbOffset;
+            break;
+          }
+        }
+      }
+      const std::string& origName = origIfce.classTypes[origTypeId].name;
+      const std::string newName = "CFt" + std::to_string(origTableId);
+      hr = origLinkage->CreateClassInstance(origName.c_str(), cbSlot, cbOff, 0, 0, &origInsts[slot]);
+      if (FAILED(hr)) {
+        overall.status = CompareResult::SKIP;
+        overall.detail = "orig CreateClassInstance(" + origName + ") " + FormatHR(hr);
+        return overall;
+      }
+      hr = newLinkage->CreateClassInstance(newName.c_str(), cbSlot, cbOff, 0, 0, &newInsts[slot]);
+      if (FAILED(hr)) {
+        overall.status = CompareResult::FAIL;
+        overall.detail = "new CreateClassInstance(" + newName + ") " + FormatHR(hr);
+        return overall;
+      }
+      origInstPtrs[slot] = origInsts[slot].Get();
+      newInstPtrs[slot] = newInsts[slot].Get();
+    }
+
+    const float clr[4] = {-7.25f, 3.5f, -1.75f, 9.125f};
+    ctx->ClearRenderTargetView(rtv.Get(), clr);
+    ctx->PSSetShader(origPS.Get(), origInstPtrs.data(), origIfce.slotCount);
+    ctx->Draw(3, 0);
+    ctx->CopyResource(stOrig.Get(), rtTex.Get());
+
+    ctx->ClearRenderTargetView(rtv.Get(), clr);
+    ctx->PSSetShader(newPS.Get(), newInstPtrs.data(), origIfce.slotCount);
+    ctx->Draw(3, 0);
+    ctx->CopyResource(stNew.Get(), rtTex.Get());
+
+    D3D11_MAPPED_SUBRESOURCE ma = {}, mb = {};
+    if (FAILED(ctx->Map(stOrig.Get(), 0, D3D11_MAP_READ, 0, &ma)) ||
+        FAILED(ctx->Map(stNew.Get(), 0, D3D11_MAP_READ, 0, &mb))) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "D3D11 Map staging failed";
+      return overall;
+    }
+    CompareResult part;
+    CompareTextureBytes(static_cast<const uint8_t*>(ma.pData), static_cast<const uint8_t*>(mb.pData),
+                        W, H, 1, ma.RowPitch, DXGI_FORMAT_R32G32B32A32_FLOAT, effMaxUlp,
+                        meta.hasMin16Float, "d3d11_rt0(t" + std::to_string(t) + ")", part);
+    ctx->Unmap(stOrig.Get(), 0);
+    ctx->Unmap(stNew.Get(), 0);
+    MergeCompare(overall, part);
+    if (overall.status == CompareResult::FAIL) break;
+  }
+
+  overall.detail = meta.refactoringAllowed ? "[d3d11 refactor]" : "[d3d11 strict]";
+  if (verbose) {
+    std::printf("%s  elems=%llu  nan=%llu  max_ulp=%u  max_abs=%.3e  %s\n",
+                overall.status == CompareResult::EXACT ? "EXACT" : (overall.status == CompareResult::FAIL ? "FAIL" : "SKIP"),
+                static_cast<unsigned long long>(overall.totalElements),
+                static_cast<unsigned long long>(overall.nanInfMatches),
+                overall.maxUlp, overall.maxAbs, overall.detail.c_str());
+    std::fflush(stdout);
+  }
+  return overall;
+}
+
+// -----------------------------------------------------------------------------
 // Main Pair Verification
 // -----------------------------------------------------------------------------
 
@@ -1747,6 +2133,10 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
   meta.inControlPoints = origMeta.inControlPoints ? origMeta.inControlPoints : newMeta.inControlPoints;
   meta.outControlPoints = origMeta.outControlPoints ? origMeta.outControlPoints : newMeta.outControlPoints;
   MergeBindings(meta, origMeta);
+
+  if (HasIfceChunk(origBc)) {
+    return VerifyD3D11InterfacePair(origBc, newBc, meta, trials, maxUlp, refactorUlp, ctx.useHardware, verbose);
+  }
 
   // Build Root Signature from union of bindings.
   // Root param 0: bounded CBV/SRV/UAV table (if any)
@@ -3100,6 +3490,7 @@ int main(int argc, char** argv) {
     }
     auto sharedDev = CreateD3D12Device(debugLayer, useHardware, verbose);
     WorkerCtx ctx;
+    ctx.useHardware = useHardware;
     if (!sharedDev || !ctx.Init(sharedDev.Get())) {
       std::fprintf(stderr, "Failed to initialize D3D12 %s device\n", useHardware ? "hardware" : "WARP");
       return 1;
@@ -3151,6 +3542,7 @@ int main(int argc, char** argv) {
   for (int w = 0; w < numWorkers; ++w) {
     workers.emplace_back([&]() {
       WorkerCtx ctx;
+      ctx.useHardware = useHardware;
       if (!ctx.Init(sharedDev.Get())) {
         std::lock_guard<std::mutex> lk(logMtx);
         std::fprintf(stderr, "Worker D3D12 WARP init failed\n");

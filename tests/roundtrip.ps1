@@ -116,9 +116,8 @@ foreach ($case in $cases) {
         if ($entry -eq "unboundedTable" -or $entry -eq "eq_sm51_unbounded") { $optFlags += "/enable_unbounded_descriptor_tables" }
         & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
-        if ($entry -ne "eq_ps_interface") {
-            $warpPairs.Add("$file`t$file.new.cso")
-        } else {
+        $warpPairs.Add("$file`t$file.new.cso")
+        if ($entry -eq "eq_ps_interface") {
             $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
             if ($newAsm -notmatch 'dcl_interface\b' -or $newAsm -notmatch 'dcl_interface_dynamicindexed\b' -or $newAsm -notmatch '\bfcall\b') {
                 throw "Lost D3D11 dynamic shader linkage instructions in $file.new.asm"
