@@ -74,7 +74,15 @@ $cases = @(
     @("ps_5_0", "eq_ps_packed_sysval"),
     @("gs_5_1", "eq_gs_51"),
     @("ds_5_1", "eq_ds_51"),
-    @("hs_5_1", "eq_hs_51")
+    @("hs_5_1", "eq_hs_51"),
+    @("cs_5_0", "eq_imm_atomics_and_raw_tgsm"),
+    @("cs_5_0", "eq_bufinfo_and_textures_extra"),
+    @("cs_5_0", "eq_alu_bit_and_ctrl"),
+    @("gs_5_0", "eq_gs_instanced"),
+    @("hs_5_0", "eq_hs_isoline"),
+    @("ds_5_0", "eq_ds_isoline"),
+    @("ps_5_0", "eq_ps_earlyz"),
+    @("ps_5_0", "eq_ps_depth_ge")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {

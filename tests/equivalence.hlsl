@@ -1022,4 +1022,204 @@ Hs51CP eq_hs_51(InputPatch<Hs51CP, 3> ip, uint id : SV_OutputControlPointID)
     o.uv = ip[id].uv + 0.25;
     return o;
 }
+#elif defined(EQ_IMM_ATOMICS_AND_RAW_TGSM)
+struct ImmAtomEntry { uint uval; int sval; };
+globallycoherent RWStructuredBuffer<ImmAtomEntry> immAtomBuf : register(u0);
+RWStructuredBuffer<uint4> immAtomOut : register(u1);
+groupshared uint rawSh[8];
+groupshared struct { int s; uint u; } rawMixed;
+
+[numthreads(4, 1, 1)]
+void eq_imm_atomics_and_raw_tgsm(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint idx = gid.x * 4u + tid.x;
+    if (tid.x == 0u)
+    {
+        rawSh[0] = 0x55u;
+        rawSh[1] = 10u;
+        rawMixed.s = -5;
+        rawMixed.u = 20u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint o0, o1, o2, o3, o4, o5;
+    int oi0, oi1, oi2;
+    InterlockedAdd(immAtomBuf[gid.x].uval, tid.x + 1u, o0);
+    InterlockedAnd(immAtomBuf[gid.x].uval, 0xFFu, o1);
+    InterlockedOr(immAtomBuf[gid.x].uval, 1u << tid.x, o2);
+    InterlockedXor(immAtomBuf[gid.x].uval, tid.x, o3);
+    InterlockedMin(immAtomBuf[gid.x].uval, tid.x + 3u, o4);
+    InterlockedMax(immAtomBuf[gid.x].uval, tid.x + 7u, o5);
+    InterlockedAdd(immAtomBuf[gid.x].sval, (int)tid.x - 2, oi0);
+    InterlockedMin(immAtomBuf[gid.x].sval, (int)tid.x - 5, oi1);
+    InterlockedMax(immAtomBuf[gid.x].sval, (int)tid.x + 5, oi2);
+    InterlockedCompareStore(immAtomBuf[gid.x].uval, 0u, 1u);
+    uint rt;
+    InterlockedAdd(rawSh[tid.x & 1u], 1u, rt);
+    int rsm;
+    uint rum;
+    InterlockedMin(rawMixed.s, (int)tid.x - 10, rsm);
+    InterlockedMax(rawMixed.u, tid.x + 30u, rum);
+    GroupMemoryBarrierWithGroupSync();
+    immAtomOut[idx] = uint4(o0 + o1 + o2 + o3, o4 + o5 + rt, (uint)(oi0 + oi1 + oi2 + rsm), rum + rawSh[0] + rawSh[1]);
+}
+
+#elif defined(EQ_BUFINFO_AND_TEXTURES_EXTRA)
+struct BfItem { float4 a; uint4 b; };
+Buffer<float4> bfTyped : register(t0);
+StructuredBuffer<BfItem> bfStruct : register(t1);
+ByteAddressBuffer bfRaw : register(t2);
+Texture2DMSArray<float4, 4> texMsArr : register(t3);
+TextureCubeArray<float4> texCubeArr : register(t4);
+SamplerState exSamp : register(s0);
+RWBuffer<uint> rwBfTyped : register(u0);
+RWStructuredBuffer<BfItem> rwBfStruct : register(u1);
+RWByteAddressBuffer rwBfRaw : register(u2);
+RWTexture1D<float4> rwTex1D : register(u3);
+RWTexture1DArray<uint4> rwTex1DArr : register(u4);
+RWTexture2DArray<int4> rwTex2DArr : register(u5);
+RWStructuredBuffer<float4> exOut : register(u6);
+
+[numthreads(4, 1, 1)]
+void eq_bufinfo_and_textures_extra(uint3 tid : SV_DispatchThreadID)
+{
+    uint d0, d1, d2, d3, d4, d5, ds0, ds1, dsw0, dsw1;
+    bfTyped.GetDimensions(d0);
+    bfStruct.GetDimensions(ds0, ds1);
+    bfRaw.GetDimensions(d1);
+    rwBfTyped.GetDimensions(d2);
+    rwBfStruct.GetDimensions(dsw0, dsw1);
+    rwBfRaw.GetDimensions(d3);
+    uint mw, mh, ma, ms;
+    texMsArr.GetDimensions(mw, mh, ma, ms);
+    float4 mv = texMsArr.Load(int3(tid.x, 0, tid.x & 1u), 0);
+    uint cw, ch, ce;
+    texCubeArr.GetDimensions(cw, ch, ce);
+    float4 cv = texCubeArr.SampleLevel(exSamp, float4(0.5, 0.25, 1.0, (float)(tid.x & 1u)), 0.0);
+    rwTex1D[tid.x] = mv + cv;
+    rwTex1DArr[uint2(tid.x, 0)] = uint4(d0 + d1, ds0 + ds1, d2 + d3, dsw0 + dsw1);
+    rwTex2DArr[uint3(tid.x, 0, 0)] = int4((int)mw, (int)mh, (int)ma, (int)(ms + cw + ch + ce));
+    exOut[tid.x] = mv + cv + float4(d0, d1, d2, d3);
+}
+
+#elif defined(EQ_ALU_BIT_AND_CTRL)
+cbuffer AluParams : register(b0)
+{
+    float4 aluA;
+    float4 aluB;
+    int4 aluI;
+    uint4 aluU;
+};
+RWStructuredBuffer<float4> aluFOut : register(u0);
+RWStructuredBuffer<uint4> aluUOut : register(u1);
+
+[numthreads(4, 1, 1)]
+void eq_alu_bit_and_ctrl(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x == 3u && aluU.x == 0xFFFFFFFFu)
+    {
+        aluFOut[tid.x] = 0;
+        return;
+    }
+    float4 q = aluA / max(abs(aluB), 0.25);
+    float d2 = dot(aluA.xy, aluB.xy);
+    uint n = ~(aluU.x + tid.x);
+    int im = min(aluI.x, (int)tid.x - 2);
+    uint um = max(aluU.y, tid.x * 3u);
+    uint umd = mad(aluU.z, tid.x + 1u, aluU.w);
+    int src = (int)(aluU.x ^ (tid.x * 0x1234567u));
+    int ext = (src << 11) >> 19;
+    float acc = 0.0;
+    [loop] for (uint k = 0; k < 4u; ++k)
+    {
+        if (k == (tid.x & 3u)) continue;
+        acc += aluA[k] * (float)(k + 1u);
+    }
+    aluFOut[tid.x] = float4(q.x + acc, q.y + d2, q.z, q.w);
+    aluUOut[tid.x] = uint4(n, (uint)im, um ^ umd, (uint)ext);
+}
+
+#elif defined(EQ_GS_INSTANCED)
+struct GsInstIn { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct GsInstOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; uint inst : TEXCOORD1; };
+
+[instance(2)]
+[maxvertexcount(3)]
+void eq_gs_instanced(triangle GsInstIn v[3], uint inst : SV_GSInstanceID, inout TriangleStream<GsInstOut> stream)
+{
+    GsInstOut o;
+    o.pos = v[0].pos + float4((float)inst * 0.25, 0.0, 0.0, 0.0);
+    o.uv = v[0].uv + (float)inst * 0.5;
+    o.inst = inst;
+    stream.Append(o);
+    stream.RestartStrip();
+}
+
+#elif defined(EQ_HS_ISOLINE)
+Texture2D<float4> hsIsoTex : register(t0);
+SamplerState hsIsoSamp : register(s0);
+struct HsIsoCP { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct HsIsoPatch { float edges[2] : SV_TessFactor; float extra : EXTRA0; };
+HsIsoPatch HsIsoPC(InputPatch<HsIsoCP, 2> ip)
+{
+    HsIsoPatch o;
+    o.edges[0] = 2.0;
+    o.edges[1] = 3.0;
+    o.extra = ip[0].uv.x + ip[1].uv.y;
+    return o;
+}
+[domain("isoline")]
+[partitioning("integer")]
+[outputtopology("line")]
+[outputcontrolpoints(2)]
+[patchconstantfunc("HsIsoPC")]
+HsIsoCP eq_hs_isoline(InputPatch<HsIsoCP, 2> ip, uint id : SV_OutputControlPointID)
+{
+    HsIsoCP o;
+    o.pos = ip[id].pos;
+    o.uv = ip[id].uv;
+    if (id == 1u)
+    {
+        o.pos.y += 1.0;
+        return o;
+    }
+    o.uv += hsIsoTex.SampleLevel(hsIsoSamp, ip[id].uv, 0.0).xy;
+    return o;
+}
+
+#elif defined(EQ_DS_ISOLINE)
+struct DsIsoCP { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct DsIsoPatch { float edges[2] : SV_TessFactor; float extra : EXTRA0; };
+struct DsIsoOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+[domain("isoline")]
+DsIsoOut eq_ds_isoline(DsIsoPatch patch, float2 t : SV_DomainLocation, const OutputPatch<DsIsoCP, 2> op)
+{
+    DsIsoOut o;
+    o.pos = lerp(op[0].pos, op[1].pos, t.x) + float4(0.0, t.y * 0.25, 0.0, 0.0);
+    o.uv = lerp(op[0].uv, op[1].uv, t.x) + patch.extra;
+    return o;
+}
+
+#elif defined(EQ_PS_EARLYZ)
+RWTexture2D<float4> earlyzUav : register(u1);
+[earlydepthstencil]
+float4 eq_ps_earlyz(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    float4 c = float4(uv, uv.x + uv.y, 1.0);
+    earlyzUav[uint2(pos.xy) & 15u] = c;
+    return c;
+}
+
+#elif defined(EQ_PS_DEPTH_GE)
+struct DepthGeOut
+{
+    float4 col : SV_Target0;
+    float depth : SV_DepthGreaterEqual;
+};
+DepthGeOut eq_ps_depth_ge(float4 pos : SV_Position, float2 uv : TEXCOORD0)
+{
+    DepthGeOut o;
+    o.col = float4(uv, 0.5, 1.0);
+    o.depth = saturate(uv.x * 0.5 + 0.25);
+    return o;
+}
 #endif
