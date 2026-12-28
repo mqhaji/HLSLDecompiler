@@ -85,7 +85,9 @@ $cases = @(
     @("ps_5_0", "eq_ps_depth_ge"),
     @("ps_5_0", "eq_ps_interface"),
     @("ps_4_0", "eq_ps_40_deriv"),
-    @("gs_4_0", "eq_gs_40_emit_cut")
+    @("gs_4_0", "eq_gs_40_emit_cut"),
+    @("ps_5_0", "eq_ps_deriv_sat_and_gather_po"),
+    @("ps_5_0", "eq_ps_tiled_all_and_double_absneg")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {
@@ -119,6 +121,12 @@ foreach ($case in $cases) {
         & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
         $warpPairs.Add("$file`t$file.new.cso")
+        if ($entry -eq "eq_ps_deriv_sat_and_gather_po") {
+            $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
+            if ($newAsm -notmatch 'dmul \[precise' -or $newAsm -notmatch 'dadd \[precise') {
+                throw "Lost [precise] modifier on double ops in $file.new.asm"
+            }
+        }
         if ($entry -eq "eq_ps_interface") {
             $newAsm = Get-Content -LiteralPath "$file.new.asm" -Raw
             if ($newAsm -notmatch 'dcl_interface\b' -or $newAsm -notmatch 'dcl_interface_dynamicindexed\b' -or $newAsm -notmatch '\bfcall\b') {

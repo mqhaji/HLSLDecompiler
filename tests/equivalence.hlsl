@@ -1313,4 +1313,95 @@ void eq_gs_40_emit_cut(triangle Gs40In v[3], inout TriangleStream<Gs40Out> strea
     }
     stream.RestartStrip();
 }
+
+#elif defined(EQ_PS_DERIV_SAT_AND_GATHER_PO)
+Texture2D<float4> dpoTex2d : register(t0);
+Texture2D<float> dpoTexDepth : register(t1);
+SamplerState dpoSamp : register(s0);
+SamplerComparisonState dpoSampCmp : register(s1);
+cbuffer DpoCB : register(b0)
+{
+    int4 dpoIv;
+    uint4 dpoUv;
+    float4 dpoFv;
+    double2 dpoD0;
+    double2 dpoD1;
+};
+
+float4 eq_ps_deriv_sat_and_gather_po(float4 p : SV_Position, float2 tc : TEXCOORD0) : SV_Target0
+{
+    // _sat on derivatives and float conversions
+    float s1 = saturate(ddx_coarse(tc.x)) + saturate(ddx_fine(tc.y)) + saturate(ddy_coarse(tc.x)) + saturate(ddy_fine(tc.y));
+    float s2 = saturate((float)dpoIv.x) + saturate((float)dpoUv.x) + saturate(f16tof32(dpoUv.y)) + saturate((float)dpoD0.x);
+
+    // gather4_po / gather4_po_c with dynamic int2 offsets
+    float4 gpo = dpoTex2d.GatherRed(dpoSamp, tc, dpoIv.xy);
+    float4 gpo4 = dpoTex2d.GatherGreen(dpoSamp, tc, dpoIv.xy, dpoIv.zw, dpoIv.xz, dpoIv.yw);
+    float4 gpoc = dpoTexDepth.GatherCmpRed(dpoSampCmp, tc, dpoFv.x, dpoIv.xy);
+
+    // minLodClamp (_cl_s) + tiled status on Sample/SampleBias/SampleGrad/SampleCmp/Gather4_po
+    uint st0, st1, st2, st3, st4;
+    float4 cl0 = dpoTex2d.Sample(dpoSamp, tc, int2(1, -1), dpoFv.y, st0);
+    float4 cl1 = dpoTex2d.SampleBias(dpoSamp, tc, dpoFv.z, int2(0, 1), dpoFv.y, st1);
+    float4 cl2 = dpoTex2d.SampleGrad(dpoSamp, tc, ddx(tc), ddy(tc), int2(-1, 0), dpoFv.y, st2);
+    float  cl3 = dpoTexDepth.SampleCmp(dpoSampCmp, tc, dpoFv.x, int2(1, 1), dpoFv.y, st3);
+    float4 cl4 = dpoTex2d.GatherRed(dpoSamp, tc, dpoIv.xy, st4);
+
+    // precise double and double modifiers (-d, abs(d))
+    precise double pd = (-dpoD0.x) * abs(dpoD1.x) + dpoD0.y;
+    double2 d2 = (-dpoD0) + abs(dpoD1);
+
+    float stSum = (CheckAccessFullyMapped(st0) ? 1.0 : 0.0) + (CheckAccessFullyMapped(st1) ? 2.0 : 0.0)
+                + (CheckAccessFullyMapped(st2) ? 4.0 : 0.0) + (CheckAccessFullyMapped(st3) ? 8.0 : 0.0)
+                + (CheckAccessFullyMapped(st4) ? 16.0 : 0.0);
+    return gpo + gpo4 + gpoc + cl0 + cl1 + cl2 + cl3 + cl4 + float4(s1, s2, (float)pd + (float)d2.x, stSum + (float)d2.y);
+}
+
+#elif defined(EQ_PS_TILED_ALL_AND_DOUBLE_ABSNEG)
+Texture2D<float4> taTex2d : register(t0);
+Texture2D<float> taTexDepth : register(t1);
+Texture2DMS<float4, 4> taTexMs : register(t2);
+ByteAddressBuffer taRaw : register(t3);
+struct TaItem { float4 a; uint4 b; };
+StructuredBuffer<TaItem> taStruct : register(t4);
+RWTexture2D<float4> taUavTex : register(u1);
+SamplerState taSamp : register(s0);
+SamplerComparisonState taSampCmp : register(s1);
+cbuffer TaCB : register(b0)
+{
+    int4 taIv;
+    float4 taFv;
+    double2 taD0;
+    double2 taD1;
+};
+
+float4 eq_ps_tiled_all_and_double_absneg(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    uint st0, st1, st2, st3, st4, st5, st6, st7;
+    float4 a = taTex2d.Load(int3(int2(p.xy) & 7, 0), int2(1, 0), st0);
+    float4 b = taTexMs.Load(int2(p.xy) & 7, 0, int2(0, 1), st1);
+    float4 c = taUavTex.Load(int2(p.xy) & 7, st2);
+    uint4 raw = taRaw.Load4(0, st3);
+    TaItem si = taStruct.Load(0, st4);
+    float4 sl = taTex2d.SampleLevel(taSamp, uv, 0.0, int2(1, -1), st5);
+    float sclz = taTexDepth.SampleCmpLevelZero(taSampCmp, uv, taFv.x, int2(-1, 1), st6);
+    float4 gpoc = taTexDepth.GatherCmpRed(taSampCmp, uv, taFv.x, taIv.xy, st7);
+
+    float lodC = taTex2d.CalculateLevelOfDetail(taSamp, uv);
+    float lodU = taTex2d.CalculateLevelOfDetailUnclamped(taSamp, uv);
+
+    // resinfo float
+    float w, h, mips;
+    taTex2d.GetDimensions(0, w, h, mips);
+    float2 invWH = 1.0 / float2(w, h);
+
+    // Double ABSNEG (-abs(d))
+    double dnegabs = -abs(taD0.x) + (-abs(taD1.y));
+
+    uint ok = (CheckAccessFullyMapped(st0) ? 1u : 0u) + (CheckAccessFullyMapped(st1) ? 2u : 0u)
+            + (CheckAccessFullyMapped(st2) ? 4u : 0u) + (CheckAccessFullyMapped(st3) ? 8u : 0u)
+            + (CheckAccessFullyMapped(st4) ? 16u : 0u) + (CheckAccessFullyMapped(st5) ? 32u : 0u)
+            + (CheckAccessFullyMapped(st6) ? 64u : 0u) + (CheckAccessFullyMapped(st7) ? 128u : 0u);
+    return a + b + c + asfloat(raw) * 0.0 + si.a + sl + sclz + gpoc + float4(lodC, lodU, invWH.x + (float)dnegabs, (float)ok + invWH.y);
+}
 #endif
