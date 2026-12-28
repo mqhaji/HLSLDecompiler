@@ -1286,9 +1286,8 @@ struct UavTrack {
   ComPtr<ID3D12Resource> work;
   ComPtr<ID3D12Resource> readbackOrig;
   ComPtr<ID3D12Resource> readbackNew;
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
-  UINT numRows = 0;
-  UINT64 rowSize = 0;
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps;
+  uint32_t numSubresources = 1;
   UINT64 totalCopyBytes = 0;
 };
 
@@ -2514,23 +2513,32 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
     ctx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &snapDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tr.snapshot));
     ctx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tr.work));
 
-    ctx.device->GetCopyableFootprints(&td, 0, 1, 0, &tr.fp, &tr.numRows, &tr.rowSize, &tr.totalCopyBytes);
+    tr.numSubresources = (bi.shape == SrvUavShape::Tex3D) ? 1u : tr.depthOrArray;
+    tr.fps.resize(tr.numSubresources);
+    std::vector<UINT> numRowsVec(tr.numSubresources);
+    std::vector<UINT64> rowSizeVec(tr.numSubresources);
+    ctx.device->GetCopyableFootprints(&td, 0, tr.numSubresources, 0, tr.fps.data(), numRowsVec.data(), rowSizeVec.data(), &tr.totalCopyBytes);
     const uint32_t bpp = FormatBytesPerPixel(tr.fmt);
     std::vector<uint8_t> staging(static_cast<size_t>(tr.totalCopyBytes), 0);
-    std::vector<uint8_t> texels;
-    FillTexelData(texels, tr.fmt, tr.width * tr.height * tr.depthOrArray, seed);
-    for (uint32_t z = 0; z < tr.fp.Footprint.Depth; ++z) {
-      for (uint32_t y = 0; y < tr.fp.Footprint.Height; ++y) {
-        std::memcpy(staging.data() + (uint64_t(z) * tr.fp.Footprint.Height + y) * tr.fp.Footprint.RowPitch,
-                    texels.data() + (uint64_t(z) * tr.fp.Footprint.Height + y) * tr.width * bpp,
-                    static_cast<size_t>(tr.width) * bpp);
+    for (uint32_t s = 0; s < tr.numSubresources; ++s) {
+      const auto& f = tr.fps[s];
+      std::vector<uint8_t> texels;
+      FillTexelData(texels, tr.fmt, f.Footprint.Width * f.Footprint.Height * f.Footprint.Depth, seed + s * 97ULL);
+      for (uint32_t z = 0; z < f.Footprint.Depth; ++z) {
+        for (uint32_t y = 0; y < f.Footprint.Height; ++y) {
+          std::memcpy(staging.data() + f.Offset + (uint64_t(z) * f.Footprint.Height + y) * f.Footprint.RowPitch,
+                      texels.data() + (uint64_t(z) * f.Footprint.Height + y) * f.Footprint.Width * bpp,
+                      static_cast<size_t>(f.Footprint.Width) * bpp);
+        }
       }
     }
     auto up = ctx.CreateUploadFilled(staging.data(), staging.size());
     keepAlive.push_back(up);
-    D3D12_TEXTURE_COPY_LOCATION srcLoc = {}; srcLoc.pResource = up.Get(); srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; srcLoc.PlacedFootprint = tr.fp;
-    D3D12_TEXTURE_COPY_LOCATION dstLoc = {}; dstLoc.pResource = tr.snapshot.Get(); dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dstLoc.SubresourceIndex = 0;
-    ctx.cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    for (uint32_t s = 0; s < tr.numSubresources; ++s) {
+      D3D12_TEXTURE_COPY_LOCATION srcLoc = {}; srcLoc.pResource = up.Get(); srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; srcLoc.PlacedFootprint = tr.fps[s];
+      D3D12_TEXTURE_COPY_LOCATION dstLoc = {}; dstLoc.pResource = tr.snapshot.Get(); dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dstLoc.SubresourceIndex = s;
+      ctx.cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    }
     ctx.Barrier(tr.snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     tr.readbackOrig = ctx.CreateBuffer(tr.totalCopyBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2868,9 +2876,11 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
         if (tr.isBuffer) {
           ctx.cmd->CopyBufferRegion(rb, 0, tr.work.Get(), 0, tr.bufSize);
         } else {
-          D3D12_TEXTURE_COPY_LOCATION srcLoc = {}; srcLoc.pResource = tr.work.Get(); srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; srcLoc.SubresourceIndex = 0;
-          D3D12_TEXTURE_COPY_LOCATION dstLoc = {}; dstLoc.pResource = rb; dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dstLoc.PlacedFootprint = tr.fp;
-          ctx.cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+          for (uint32_t s = 0; s < tr.numSubresources; ++s) {
+            D3D12_TEXTURE_COPY_LOCATION srcLoc = {}; srcLoc.pResource = tr.work.Get(); srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; srcLoc.SubresourceIndex = s;
+            D3D12_TEXTURE_COPY_LOCATION dstLoc = {}; dstLoc.pResource = rb; dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dstLoc.PlacedFootprint = tr.fps[s];
+            ctx.cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+          }
         }
         ctx.Barrier(tr.work.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
@@ -2922,9 +2932,12 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
           CompareDwords(&ca, &cb, 1, false, 0, false, lbl + ".counter", part);
         }
       } else {
-        CompareTextureBytes(static_cast<const uint8_t*>(pa), static_cast<const uint8_t*>(pb),
-                            tr.width, tr.height, tr.depthOrArray, tr.fp.Footprint.RowPitch,
-                            tr.fmt, effMaxUlp, meta.hasMin16Float, lbl, part);
+        for (uint32_t s = 0; s < tr.numSubresources; ++s) {
+          const auto& f = tr.fps[s];
+          CompareTextureBytes(static_cast<const uint8_t*>(pa) + f.Offset, static_cast<const uint8_t*>(pb) + f.Offset,
+                              f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth, f.Footprint.RowPitch,
+                              tr.fmt, effMaxUlp, meta.hasMin16Float, lbl + ".s" + std::to_string(s), part);
+        }
       }
       D3D12_RANGE wr = {0, 0};
       tr.readbackOrig->Unmap(0, &wr);

@@ -8650,7 +8650,9 @@ public:
 						applySwizzle(op1, fixImm(op4, instr->asOperands[3]), false, true);
 						{
 							const string w = swizCount(op1);
-							const string expr = addExpr(mpF(op2, instr->asOperands[1], w) + " * " + mpF(op3, instr->asOperands[2], w), mpF(op4, instr->asOperands[3], w));
+							const string expr = preciseInstruction
+								? ("mad(" + mpF(op2, instr->asOperands[1], w) + ", " + mpF(op3, instr->asOperands[2], w) + ", " + mpF(op4, instr->asOperands[3], w) + ")")
+								: addExpr(mpF(op2, instr->asOperands[1], w) + " * " + mpF(op3, instr->asOperands[2], w), mpF(op4, instr->asOperands[3], w));
 							if (!instr->bSaturate)
 								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
 							else
@@ -10339,7 +10341,8 @@ public:
 			mLastStatement = instr;
 		}
 
-		if (iNr != inst_count) logDecompileError("Disassembly ended before all instructions were translated");
+		if (iNr != inst_count && !(shader->dx9Shader && iNr + 1 == inst_count && (*instructions)[iNr].eOpcode == OPCODE_RET))
+			logDecompileError("Disassembly ended before all instructions were translated");
 
 		if (isHull)
 		{
