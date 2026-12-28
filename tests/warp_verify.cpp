@@ -981,21 +981,42 @@ struct GpuBuf {
   uint64_t size = 0;
 };
 
-static ComPtr<ID3D12Device> CreateWarpDevice(bool debugLayer) {
+static ComPtr<ID3D12Device> CreateD3D12Device(bool debugLayer, bool useHardware, bool verbose = false) {
   if (debugLayer) {
     ComPtr<ID3D12Debug> dbg;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
   }
   ComPtr<IDXGIFactory4> factory;
   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return nullptr;
-  ComPtr<IDXGIAdapter1> warp;
-  if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) return nullptr;
-  ComPtr<ID3D12Device> dev;
-  HRESULT hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&dev));
-  if (FAILED(hr)) hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
-  if (FAILED(hr)) hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
-  if (FAILED(hr)) return nullptr;
-  return dev;
+  if (!useHardware) {
+    ComPtr<IDXGIAdapter1> warp;
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) return nullptr;
+    ComPtr<ID3D12Device> dev;
+    HRESULT hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) return nullptr;
+    return dev;
+  }
+  for (UINT idx = 0; ; ++idx) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+    DXGI_ADAPTER_DESC1 desc = {};
+    if (FAILED(adapter->GetDesc1(&desc))) continue;
+    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+    ComPtr<ID3D12Device> dev;
+    HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
+    if (SUCCEEDED(hr)) {
+      if (verbose) {
+        std::printf("Adapter: %ls\n", desc.Description);
+        std::fflush(stdout);
+      }
+      return dev;
+    }
+  }
+  return nullptr;
 }
 
 struct WorkerCtx {
@@ -3036,6 +3057,7 @@ int main(int argc, char** argv) {
   bool verbose = false;
   bool debugLayer = false;
   bool lowPriority = false;
+  bool useHardware = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -3048,6 +3070,7 @@ int main(int argc, char** argv) {
     else if (a == "--verbose") verbose = true;
     else if (a == "--debug-layer") debugLayer = true;
     else if (a == "--low-priority") lowPriority = true;
+    else if (a == "--hardware") useHardware = true;
     else positional.push_back(a);
   }
 
@@ -3058,14 +3081,14 @@ int main(int argc, char** argv) {
   if (batchFile.empty()) {
     if (positional.size() != 2) {
       std::fprintf(stderr, "Usage:\n"
-                           "  warp_verify <orig.cso> <new.cso> [--trials N] [--max-ulp U] [--refactor-ulp R] [--verbose] [--debug-layer]\n"
-                           "  warp_verify --batch <pairs.tsv> [--jobs 1..4] [--trials N] [--max-ulp U] [--refactor-ulp R] [--low-priority] [--log path]\n");
+                           "  warp_verify <orig.cso> <new.cso> [--trials N] [--max-ulp U] [--refactor-ulp R] [--verbose] [--debug-layer] [--hardware]\n"
+                           "  warp_verify --batch <pairs.tsv> [--jobs 1..4] [--trials N] [--max-ulp U] [--refactor-ulp R] [--low-priority] [--hardware] [--log path]\n");
       return 2;
     }
-    auto sharedDev = CreateWarpDevice(debugLayer);
+    auto sharedDev = CreateD3D12Device(debugLayer, useHardware, verbose);
     WorkerCtx ctx;
     if (!sharedDev || !ctx.Init(sharedDev.Get())) {
-      std::fprintf(stderr, "Failed to initialize D3D12 WARP device\n");
+      std::fprintf(stderr, "Failed to initialize D3D12 %s device\n", useHardware ? "hardware" : "WARP");
       return 1;
     }
     auto r = VerifyPair(ctx, positional[0], positional[1], trials, maxUlp, refactorUlp, verbose);
@@ -3100,9 +3123,9 @@ int main(int argc, char** argv) {
   std::ofstream logFile;
   if (!logPath.empty()) logFile.open(logPath, std::ios::out | std::ios::trunc);
 
-  auto sharedDev = CreateWarpDevice(false);
+  auto sharedDev = CreateD3D12Device(false, useHardware, verbose);
   if (!sharedDev) {
-    std::fprintf(stderr, "Failed to initialize shared D3D12 WARP device\n");
+    std::fprintf(stderr, "Failed to initialize shared D3D12 %s device\n", useHardware ? "hardware" : "WARP");
     return 1;
   }
 
