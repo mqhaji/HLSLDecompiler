@@ -1779,4 +1779,15 @@ EqHsXOut eq_hs_int_x0(InputPatch<EqHsXIn, 3> ip, uint id : SV_OutputControlPoint
     o.id = arr[id];
     return o;
 }
+
+#elif defined(EQ_PS_UINT_F16_TARGET)
+void eq_ps_uint_f16_target(float4 pos : SV_Position, float2 uv : TEXCOORD0,
+                           out float4 c0 : SV_Target0, out uint2 c1 : SV_Target1, out int2 c2 : SV_Target2)
+{
+    c0 = float4(uv.x, uv.y, pos.z, 1.0);
+    uint h0 = f32tof16(uv.x * 0.5 + 0.125);
+    uint h1 = f32tof16(uv.y * 0.25);
+    c1 = uint2(h0, h1 | (asuint(pos.x) & 0xFFFF0000u));
+    c2 = int2((int)h0, -(int)h1);
+}
 #endif

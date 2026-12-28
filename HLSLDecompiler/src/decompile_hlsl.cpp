@@ -779,6 +779,7 @@ public:
 
 	void WriteDomainSignature(Shader *shader)
 	{
+		mIntegerOutputs.clear();
 		const ShaderInfo &info = *shader->sInfo;
 		uint32_t inCP = 0;
 		string domain = "tri";
@@ -911,6 +912,12 @@ public:
 		}
 
 		// Domain shader outputs (OSGN).
+		for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
+		{
+			const auto &p = info.psOutputSignatures[i];
+			if (p.ui32Register < 32 && p.eComponentType != INOUT_COMPONENT_FLOAT32)
+				mIntegerOutputs.insert(p.ui32Register);
+		}
 		set<uint32_t> declaredOutputs;
 		for (uint32_t i = 0; i < info.ui32NumOutputSignatures; ++i)
 		{
@@ -922,10 +929,12 @@ public:
 			string type = p.eComponentType == INOUT_COMPONENT_UINT32 ? "uint" : p.eComponentType == INOUT_COMPONENT_SINT32 ? "int" : "float";
 			string var = "out_" + to_string(i);
 			string slot = to_string(p.ui32Register);
+			const bool isIntReg = mIntegerOutputs.count(p.ui32Register) != 0;
 			args += "  out " + type + (mask.size() > 1 ? to_string(mask.size()) : "") + " " + var + " : " + p.SemanticName + to_string(p.ui32SemanticIndex) + ",\n";
-			if (declaredOutputs.insert(p.ui32Register).second) locals += "  float4 o" + slot + " = 0;\n";
+			if (declaredOutputs.insert(p.ui32Register).second) locals += string(isIntReg ? "  uint4 o" : "  float4 o") + slot + " = 0;\n";
 			string val = "o" + slot + "." + mask;
-			if (type != "float") val = "as" + type + "(" + val + ")";
+			if (isIntReg && type == "float") val = "asfloat(" + val + ")";
+			else if (type != "float") val = "as" + type + "(" + val + ")";
 			mOutputAssignments += "  " + var + " = " + val + ";\n";
 		}
 		if (!args.empty()) args.resize(args.size() - 2);
@@ -1332,6 +1341,12 @@ public:
 						groups[p.ui32Register] = "centroid ";
 				}
 			}
+			if (output)
+			{
+				for (uint32_t i = 0; i < count; ++i)
+					if (sig[i].ui32Register != UINT32_MAX && sig[i].eComponentType != INOUT_COMPONENT_FLOAT32)
+						mIntegerOutputs.insert(sig[i].ui32Register);
+			}
 			for (uint32_t i = 0; i < count; ++i)
 			{
 				const auto &param = sig[i];
@@ -1363,7 +1378,8 @@ public:
 				string qualifier = output ? "out " : slot != UINT32_MAX ? GetInterpolation(shader, reg) : "";
 				if (groups.count(slot) && (output || qualifier.empty())) qualifier += groups.at(slot);
 				const bool array = separate.count(i) && !groups.count(slot);
-				const bool alias = array || type != "float" || (slot != UINT32_MAX && (uses[slot] > 1 || mask != string("xyzw", mask.size())));
+				const bool isIntOutput = output && slot != UINT32_MAX && mIntegerOutputs.count(slot) != 0;
+				const bool alias = array || type != "float" || isIntOutput || (slot != UINT32_MAX && (uses[slot] > 1 || mask != string("xyzw", mask.size())));
 				string name = reg;
 				if (alias)
 				{
@@ -1378,14 +1394,16 @@ public:
 					{
 						if (declared.insert(reg).second)
 						{
-							if (mHasSubroutines) subGlobals += "static float4 " + reg + ";\n";
-							else locals += "  float4 " + reg + " = 0;\n";
+							const char *regType = isIntOutput ? "uint4 " : "float4 ";
+							if (mHasSubroutines) subGlobals += string("static ") + regType + reg + ";\n";
+							else locals += string("  ") + regType + reg + " = 0;\n";
 						}
 						string lanes = reg + "." + mask;
 						string field = array ? name + "[0]" : name;
 						if (output)
 						{
-							string value = type == "float" ? lanes : "as" + type + "(" + lanes + ")";
+							string value = (isIntOutput && type == "float") ? ("asfloat(" + lanes + ")")
+								: (type != "float" ? ("as" + type + "(" + lanes + ")") : lanes);
 							mOutputAssignments += "  " + field + " = " + value + ";\n";
 						}
 						else
