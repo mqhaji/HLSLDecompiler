@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
 
 function Get-ShaderSignature([string]$Listing) {
     $rows = foreach ($line in Get-Content -LiteralPath $Listing) {
-        if ($line -match '^// (Input|Output) signature:') { $stage = $Matches[1] }
+        if ($line -match '^// (Input|Output|Patch Constant) signature:') { $stage = $Matches[1] }
         if ($stage -and $line -match '^// \w+\s+\d+\s+[xyzw]+\s+\d+\s+\w+\s+\w+') {
             "$stage " + (($line -split '\s+')[1..6] -join ' ')
         }
@@ -99,9 +99,7 @@ foreach ($case in $cases) {
         if ($entry -eq "unboundedTable" -or $entry -eq "eq_sm51_unbounded") { $optFlags += "/enable_unbounded_descriptor_tables" }
         & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
-        if (!$profile.StartsWith("ds_") -and !$profile.StartsWith("hs_")) {
-            $warpPairs.Add("$file`t$file.new.cso")
-        }
+        $warpPairs.Add("$file`t$file.new.cso")
         $signature = Get-ShaderSignature "$file.asm"
         if (!$signature -and !$profile.StartsWith("cs_")) { throw "No signature in $file.asm" }
         if ($signature -ne (Get-ShaderSignature "$file.new.asm")) {

@@ -260,7 +260,7 @@ struct BindingInfo {
   std::set<std::pair<uint32_t, uint32_t>> intCbLanes; // (vecIndex, comp 0..3)
 };
 
-enum class ShaderStage { Unknown, VS, PS, CS, GS };
+enum class ShaderStage { Unknown, VS, PS, CS, GS, HS, DS };
 
 struct SigParam {
   std::string semanticName;
@@ -284,6 +284,10 @@ struct ShaderMeta {
   uint32_t tgX = 1, tgY = 1, tgZ = 1;
   D3D12_PRIMITIVE_TOPOLOGY_TYPE gsTopoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   D3D12_PRIMITIVE_TOPOLOGY gsTopo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+  std::string tessDomain = "tri";
+  uint32_t inControlPoints = 0;
+  uint32_t outControlPoints = 0;
+  std::vector<SigParam> patchConstants;
   std::map<BindingKey, BindingInfo> bindings;
   std::vector<SigParam> inputs;
   std::vector<SigParam> outputs;
@@ -439,6 +443,28 @@ static void ParseDisassembly(const std::vector<uint8_t>& bc, ShaderMeta& meta) {
       if (StartsWith(t, "ps_")) { meta.stage = ShaderStage::PS; meta.isSm51 = t.find("_5_1") != std::string::npos; continue; }
       if (StartsWith(t, "cs_")) { meta.stage = ShaderStage::CS; meta.isSm51 = t.find("_5_1") != std::string::npos; continue; }
       if (StartsWith(t, "gs_")) { meta.stage = ShaderStage::GS; meta.isSm51 = t.find("_5_1") != std::string::npos; continue; }
+      if (StartsWith(t, "hs_5_")) { meta.stage = ShaderStage::HS; meta.isSm51 = t.find("_5_1") != std::string::npos; continue; }
+      if (StartsWith(t, "ds_5_")) { meta.stage = ShaderStage::DS; meta.isSm51 = t.find("_5_1") != std::string::npos; continue; }
+    }
+    if (StartsWith(t, "dcl_tessellator_domain")) {
+      if (t.find("domain_quad") != std::string::npos) meta.tessDomain = "quad";
+      else if (t.find("domain_isoline") != std::string::npos) meta.tessDomain = "isoline";
+      else meta.tessDomain = "tri";
+      continue;
+    }
+    if (StartsWith(t, "dcl_input_control_point_count")) {
+      size_t p = 29;
+      while (p < t.size() && !std::isdigit(static_cast<unsigned char>(t[p]))) ++p;
+      int n = ParseIntAfter(t, p);
+      if (n > 0) meta.inControlPoints = static_cast<uint32_t>(n);
+      continue;
+    }
+    if (StartsWith(t, "dcl_output_control_point_count")) {
+      size_t p = 30;
+      while (p < t.size() && !std::isdigit(static_cast<unsigned char>(t[p]))) ++p;
+      int n = ParseIntAfter(t, p);
+      if (n > 0) meta.outControlPoints = static_cast<uint32_t>(n);
+      continue;
     }
     if (StartsWith(t, "dcl_globalFlags")) {
       if (t.find("refactoringAllowed") != std::string::npos) meta.refactoringAllowed = true;
@@ -757,6 +783,8 @@ static void ParseReflection(const std::vector<uint8_t>& bc, ShaderMeta& meta, bo
   else if (type == D3D12_SHVER_PIXEL_SHADER) meta.stage = ShaderStage::PS;
   else if (type == D3D12_SHVER_COMPUTE_SHADER) meta.stage = ShaderStage::CS;
   else if (type == D3D12_SHVER_GEOMETRY_SHADER) meta.stage = ShaderStage::GS;
+  else if (type == D3D12_SHVER_HULL_SHADER) meta.stage = ShaderStage::HS;
+  else if (type == D3D12_SHVER_DOMAIN_SHADER) meta.stage = ShaderStage::DS;
   if (D3D12_SHVER_GET_MAJOR(sd.Version) == 5 && D3D12_SHVER_GET_MINOR(sd.Version) >= 1)
     meta.isSm51 = true;
 
@@ -882,6 +910,21 @@ static void ParseReflection(const std::vector<uint8_t>& bc, ShaderMeta& meta, bo
       if (StartsWith(up, "SV_DEPTH") || sp.systemValueType == D3D_NAME_DEPTH ||
           sp.systemValueType == D3D_NAME_DEPTH_GREATER_EQUAL || sp.systemValueType == D3D_NAME_DEPTH_LESS_EQUAL)
         meta.hasDepthOut = true;
+    }
+    meta.patchConstants.clear();
+    for (UINT i = 0; i < sd.PatchConstantParameters; ++i) {
+      D3D12_SIGNATURE_PARAMETER_DESC pd = {};
+      if (FAILED(refl->GetPatchConstantParameterDesc(i, &pd))) continue;
+      SigParam sp;
+      sp.semanticName = pd.SemanticName ? pd.SemanticName : "";
+      sp.semanticIndex = pd.SemanticIndex;
+      sp.registerIndex = pd.Register;
+      sp.mask = pd.Mask;
+      sp.readWriteMask = pd.ReadWriteMask;
+      sp.stream = pd.Stream;
+      sp.systemValueType = pd.SystemValueType;
+      sp.componentType = pd.ComponentType;
+      meta.patchConstants.push_back(sp);
     }
   }
 }
@@ -1460,6 +1503,182 @@ static std::string GeneratePassthroughVS(const std::vector<SigParam>& psOrGsInpu
   return ss.str();
 }
 
+static std::string SigTypeName(const SigParam& p) {
+  const int n = std::max(1, MaskComponentCount(p.mask));
+  std::string type = p.componentType == D3D_REGISTER_COMPONENT_UINT32 ? "uint"
+                   : p.componentType == D3D_REGISTER_COMPONENT_SINT32 ? "int"
+                   : "float";
+  if (n > 1) type += std::to_string(n);
+  return type;
+}
+
+static std::string GeneratePassthroughHS(const ShaderMeta& meta) {
+  const uint32_t cp = std::max(1u, meta.inControlPoints);
+  const std::string topo = meta.tessDomain == "isoline" ? "line" : "triangle_cw";
+  std::vector<SigParam> edges, inside, user;
+  for (const auto& p : meta.patchConstants) {
+    const std::string up = ToUpper(p.semanticName);
+    if (up == "SV_TESSFACTOR") edges.push_back(p);
+    else if (up == "SV_INSIDETESSFACTOR") inside.push_back(p);
+    else user.push_back(p);
+  }
+  auto bySemIdx = [](const SigParam& a, const SigParam& b) { return a.semanticIndex < b.semanticIndex; };
+  std::sort(edges.begin(), edges.end(), bySemIdx);
+  std::sort(inside.begin(), inside.end(), bySemIdx);
+
+  std::ostringstream ss;
+  ss << "struct HSCP {\n";
+  for (size_t i = 0; i < meta.inputs.size(); ++i) {
+    const auto& p = meta.inputs[i];
+    const std::string up = ToUpper(p.semanticName);
+    if (up == "SV_PRIMITIVEID" || up == "SV_OUTPUTCONTROLPOINTID") continue;
+    ss << "  " << SigTypeName(p) << " v" << i << " : " << p.semanticName;
+    if (p.semanticIndex > 0 || !StartsWith(up, "SV_")) ss << p.semanticIndex;
+    ss << ";\n";
+  }
+  ss << "};\n";
+
+  ss << "struct HSPatch {\n";
+  if (!edges.empty()) ss << "  float edges[" << edges.size() << "] : SV_TessFactor;\n";
+  if (inside.size() == 1) ss << "  float inside : SV_InsideTessFactor;\n";
+  else if (inside.size() > 1) ss << "  float inside[" << inside.size() << "] : SV_InsideTessFactor;\n";
+  for (size_t i = 0; i < user.size(); ++i) {
+    ss << "  " << SigTypeName(user[i]) << " u" << i << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
+  }
+  ss << "};\n";
+
+  ss << "HSPatch PCF(InputPatch<HSCP, " << cp << "> ip, uint vPrim : SV_PrimitiveID) {\n";
+  ss << "  HSPatch o = (HSPatch)0;\n";
+  for (size_t i = 0; i < edges.size(); ++i) {
+    ss << "  o.edges[" << i << "] = " << (2.0f + 0.5f * float(i)) << ";\n";
+  }
+  if (inside.size() == 1) {
+    ss << "  o.inside = 2.5;\n";
+  } else {
+    for (size_t i = 0; i < inside.size(); ++i) {
+      ss << "  o.inside[" << i << "] = " << (2.5f + 0.5f * float(i)) << ";\n";
+    }
+  }
+  for (size_t i = 0; i < user.size(); ++i) {
+    const auto& p = user[i];
+    const int n = std::max(1, MaskComponentCount(p.mask));
+    const std::string t = SigTypeName(p);
+    ss << "  o.u" << i << " = " << t << "(";
+    for (int c = 0; c < n; ++c) {
+      if (c) ss << ", ";
+      if (p.componentType == D3D_REGISTER_COMPONENT_UINT32)
+        ss << "(vPrim + " << (i * 3 + c + 1) << "u)";
+      else if (p.componentType == D3D_REGISTER_COMPONENT_SINT32)
+        ss << "((int)vPrim - " << (int(i) - c + 1) << ")";
+      else
+        ss << "((float)(vPrim + 1u) * " << (0.25f + 0.125f * float(i + c)) << ")";
+    }
+    ss << ");\n";
+  }
+  ss << "  return o;\n}\n";
+
+  ss << "[domain(\"" << meta.tessDomain << "\")]\n"
+     << "[partitioning(\"integer\")]\n"
+     << "[outputtopology(\"" << topo << "\")]\n"
+     << "[outputcontrolpoints(" << cp << ")]\n"
+     << "[patchconstantfunc(\"PCF\")]\n"
+     << "HSCP main(InputPatch<HSCP, " << cp << "> ip, uint id : SV_OutputControlPointID) {\n"
+     << "  return ip[id];\n}\n";
+  return ss.str();
+}
+
+static std::string GenerateCompanionDS(const ShaderMeta& meta) {
+  const uint32_t outCP = std::max(1u, meta.outControlPoints);
+  std::vector<SigParam> edges, inside, user;
+  for (const auto& p : meta.patchConstants) {
+    const std::string up = ToUpper(p.semanticName);
+    if (up == "SV_TESSFACTOR") edges.push_back(p);
+    else if (up == "SV_INSIDETESSFACTOR") inside.push_back(p);
+    else user.push_back(p);
+  }
+  auto bySemIdx = [](const SigParam& a, const SigParam& b) { return a.semanticIndex < b.semanticIndex; };
+  std::sort(edges.begin(), edges.end(), bySemIdx);
+  std::sort(inside.begin(), inside.end(), bySemIdx);
+
+  const size_t patchFieldCount = edges.size() + inside.size() + user.size();
+  const bool emitAllCP = (size_t(outCP) * meta.outputs.size() + patchFieldCount) <= 28;
+  const std::string uvType = (meta.tessDomain == "quad" || meta.tessDomain == "isoline") ? "float2" : "float3";
+
+  std::ostringstream ss;
+  ss << "struct DSIn {\n";
+  for (size_t i = 0; i < meta.outputs.size(); ++i) {
+    const auto& p = meta.outputs[i];
+    const std::string up = ToUpper(p.semanticName);
+    ss << "  " << SigTypeName(p) << " c" << i << " : " << p.semanticName;
+    if (p.semanticIndex > 0 || !StartsWith(up, "SV_")) ss << p.semanticIndex;
+    ss << ";\n";
+  }
+  ss << "};\n";
+
+  ss << "struct DSPatch {\n";
+  if (!edges.empty()) ss << "  float edges[" << edges.size() << "] : SV_TessFactor;\n";
+  if (inside.size() == 1) ss << "  float inside : SV_InsideTessFactor;\n";
+  else if (inside.size() > 1) ss << "  float inside[" << inside.size() << "] : SV_InsideTessFactor;\n";
+  for (size_t i = 0; i < user.size(); ++i) {
+    ss << "  " << SigTypeName(user[i]) << " u" << i << " : " << user[i].semanticName << user[i].semanticIndex << ";\n";
+  }
+  ss << "};\n";
+
+  ss << "struct DSOut {\n";
+  uint32_t tc = 0;
+  std::ostringstream body;
+  for (size_t i = 0; i < edges.size(); ++i) {
+    ss << "  float p_e" << i << " : TEXCOORD" << tc++ << ";\n";
+    body << "  o.p_e" << i << " = patch.edges[" << i << "];\n";
+  }
+  if (inside.size() == 1) {
+    ss << "  float p_in0 : TEXCOORD" << tc++ << ";\n";
+    body << "  o.p_in0 = patch.inside;\n";
+  } else {
+    for (size_t i = 0; i < inside.size(); ++i) {
+      ss << "  float p_in" << i << " : TEXCOORD" << tc++ << ";\n";
+      body << "  o.p_in" << i << " = patch.inside[" << i << "];\n";
+    }
+  }
+  for (size_t i = 0; i < user.size(); ++i) {
+    ss << "  " << SigTypeName(user[i]) << " p_u" << i << " : TEXCOORD" << tc++ << ";\n";
+    body << "  o.p_u" << i << " = patch.u" << i << ";\n";
+  }
+  if (emitAllCP) {
+    for (uint32_t c = 0; c < outCP; ++c) {
+      for (size_t i = 0; i < meta.outputs.size(); ++i) {
+        ss << "  " << SigTypeName(meta.outputs[i]) << " cp" << c << "_" << i << " : TEXCOORD" << tc++ << ";\n";
+        body << "  o.cp" << c << "_" << i << " = op[" << c << "].c" << i << ";\n";
+      }
+    }
+  } else if (!meta.outputs.empty()) {
+    for (size_t i = 0; i < meta.outputs.size(); ++i) {
+      const std::string t = SigTypeName(meta.outputs[i]);
+      ss << "  " << t << " cp0_" << i << " : TEXCOORD" << tc++ << ";\n";
+      body << "  o.cp0_" << i << " = op[0].c" << i << ";\n";
+      if (outCP > 1) {
+        ss << "  " << t << " cpL_" << i << " : TEXCOORD" << tc++ << ";\n";
+        body << "  o.cpL_" << i << " = op[" << (outCP - 1) << "].c" << i << ";\n";
+      }
+      if (meta.outputs[i].componentType == D3D_REGISTER_COMPONENT_FLOAT32) {
+        ss << "  " << t << " cpB_" << i << " : TEXCOORD" << tc++ << ";\n";
+        body << "  o.cpB_" << i << " = (" << t << ")0;\n";
+        body << "  [unroll] for (uint k = 0; k < " << outCP << "u; ++k) o.cpB_" << i << " += op[k].c" << i << " * (uv.x + (float)k * 0.0625);\n";
+      }
+    }
+  }
+  ss << "  float2 domLoc : TEXCOORD" << tc++ << ";\n";
+  body << "  o.domLoc = uv.xy;\n";
+  ss << "};\n";
+
+  ss << "[domain(\"" << meta.tessDomain << "\")]\n"
+     << "DSOut main(DSPatch patch, " << uvType << " uv : SV_DomainLocation, const OutputPatch<DSIn, " << outCP << "> op) {\n"
+     << "  DSOut o = (DSOut)0;\n"
+     << body.str()
+     << "  return o;\n}\n";
+  return ss.str();
+}
+
 // -----------------------------------------------------------------------------
 // Main Pair Verification
 // -----------------------------------------------------------------------------
@@ -1500,6 +1719,9 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
   }
   meta.gsTopoType = origMeta.gsTopoType;
   meta.gsTopo = origMeta.gsTopo;
+  meta.tessDomain = origMeta.tessDomain;
+  meta.inControlPoints = origMeta.inControlPoints ? origMeta.inControlPoints : newMeta.inControlPoints;
+  meta.outControlPoints = origMeta.outControlPoints ? origMeta.outControlPoints : newMeta.outControlPoints;
   MergeBindings(meta, origMeta);
 
   // Build Root Signature from union of bindings.
@@ -1676,7 +1898,7 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
 
   // Build PSOs
   ComPtr<ID3D12PipelineState> psoOrig, psoNew;
-  ComPtr<ID3DBlob> helperVsBlob;
+  ComPtr<ID3DBlob> helperVsBlob, helperHsBlob, helperDsBlob;
   std::vector<DXGI_FORMAT> rtvFormats;
   std::vector<D3D12_INPUT_ELEMENT_DESC> inputElems;
   std::vector<D3D12_SO_DECLARATION_ENTRY> soEntries;
@@ -1880,6 +2102,135 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
     if (FAILED(hr)) {
       overall.status = CompareResult::FAIL;
       overall.detail = "CreateGraphicsPSO(GS) new " + FormatHR(hr);
+      return overall;
+    }
+  } else if (meta.stage == ShaderStage::DS) {
+    std::string vsSrc = GeneratePassthroughVS(meta.inputs, true);
+    std::string hsSrc = GeneratePassthroughHS(meta);
+    ComPtr<ID3DBlob> err;
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = D3DCompile(vsSrc.c_str(), vsSrc.size(), "dsvs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &helperVsBlob, &err);
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "compile DS passthrough VS failed";
+      return overall;
+    }
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = D3DCompile(hsSrc.c_str(), hsSrc.size(), "dshs", nullptr, nullptr, "main", "hs_5_0", 0, 0, &helperHsBlob, &err);
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "compile DS passthrough HS failed: " +
+          (err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : FormatHR(hr));
+      return overall;
+    }
+    if (!BuildSoEntries(meta.outputs, soEntries, soStrides, streamFloatMap)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "DS has no stream-out outputs";
+      return overall;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psd = {};
+    psd.pRootSignature = rs.Get();
+    psd.VS = {helperVsBlob->GetBufferPointer(), helperVsBlob->GetBufferSize()};
+    psd.HS = {helperHsBlob->GetBufferPointer(), helperHsBlob->GetBufferSize()};
+    psd.DS = {origBc.data(), origBc.size()};
+    psd.StreamOutput.pSODeclaration = soEntries.data();
+    psd.StreamOutput.NumEntries = static_cast<UINT>(soEntries.size());
+    psd.StreamOutput.pBufferStrides = soStrides.data();
+    psd.StreamOutput.NumStrides = 4;
+    psd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+    psd.SampleMask = UINT_MAX;
+    psd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    psd.SampleDesc.Count = 1;
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = ctx.device->CreateGraphicsPipelineState(&psd, IID_PPV_ARGS(&psoOrig));
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "CreateGraphicsPSO(DS) orig " + FormatHR(hr);
+      return overall;
+    }
+    psd.DS = {newBc.data(), newBc.size()};
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = ctx.device->CreateGraphicsPipelineState(&psd, IID_PPV_ARGS(&psoNew));
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::FAIL;
+      overall.detail = "CreateGraphicsPSO(DS) new " + FormatHR(hr);
+      return overall;
+    }
+  } else if (meta.stage == ShaderStage::HS) {
+    std::string vsSrc = GeneratePassthroughVS(meta.inputs, true);
+    std::string dsSrc = GenerateCompanionDS(meta);
+    ComPtr<ID3DBlob> err;
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = D3DCompile(vsSrc.c_str(), vsSrc.size(), "hsvs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &helperVsBlob, &err);
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "compile HS passthrough VS failed";
+      return overall;
+    }
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = D3DCompile(dsSrc.c_str(), dsSrc.size(), "hsds", nullptr, nullptr, "main", "ds_5_0", 0, 0, &helperDsBlob, &err);
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "compile HS companion DS failed: " +
+          (err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : FormatHR(hr));
+      return overall;
+    }
+    std::vector<uint8_t> dsBc(
+        static_cast<const uint8_t*>(helperDsBlob->GetBufferPointer()),
+        static_cast<const uint8_t*>(helperDsBlob->GetBufferPointer()) + helperDsBlob->GetBufferSize());
+    ShaderMeta dsMeta;
+    ParseReflection(dsBc, dsMeta, true);
+    if (!BuildSoEntries(dsMeta.outputs, soEntries, soStrides, streamFloatMap)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "HS companion DS has no stream-out outputs";
+      return overall;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psd = {};
+    psd.pRootSignature = rs.Get();
+    psd.VS = {helperVsBlob->GetBufferPointer(), helperVsBlob->GetBufferSize()};
+    psd.HS = {origBc.data(), origBc.size()};
+    psd.DS = {helperDsBlob->GetBufferPointer(), helperDsBlob->GetBufferSize()};
+    psd.StreamOutput.pSODeclaration = soEntries.data();
+    psd.StreamOutput.NumEntries = static_cast<UINT>(soEntries.size());
+    psd.StreamOutput.pBufferStrides = soStrides.data();
+    psd.StreamOutput.NumStrides = 4;
+    psd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+    psd.SampleMask = UINT_MAX;
+    psd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    psd.SampleDesc.Count = 1;
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = ctx.device->CreateGraphicsPipelineState(&psd, IID_PPV_ARGS(&psoOrig));
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::SKIP;
+      overall.detail = "CreateGraphicsPSO(HS) orig " + FormatHR(hr);
+      return overall;
+    }
+    psd.HS = {newBc.data(), newBc.size()};
+    {
+      std::lock_guard<std::mutex> lk(gCompilerMtx);
+      hr = ctx.device->CreateGraphicsPipelineState(&psd, IID_PPV_ARGS(&psoNew));
+    }
+    if (FAILED(hr)) {
+      overall.status = CompareResult::FAIL;
+      overall.detail = "CreateGraphicsPSO(HS) new " + FormatHR(hr);
       return overall;
     }
   }
@@ -2313,11 +2664,12 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
     vbv.SizeInBytes = static_cast<UINT>(vdata.size());
   }
 
-  // SO buffers for VS / GS
+  // SO buffers for VS / GS / DS / HS
   constexpr uint64_t SO_CAP = 65536;
   std::vector<ComPtr<ID3D12Resource>> soBufs, soRbOrig, soRbNew;
   ComPtr<ID3D12Resource> zeroFill;
-  if (meta.stage == ShaderStage::VS || meta.stage == ShaderStage::GS) {
+  if (meta.stage == ShaderStage::VS || meta.stage == ShaderStage::GS ||
+      meta.stage == ShaderStage::DS || meta.stage == ShaderStage::HS) {
     std::vector<uint8_t> zeros(SO_CAP + 256, 0);
     zeroFill = ctx.CreateUploadFilled(zeros.data(), zeros.size());
     for (int i = 0; i < 4; ++i) {
@@ -2464,6 +2816,11 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
             ctx.cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             if (vb) ctx.cmd->IASetVertexBuffers(0, 1, &vbv);
             ctx.cmd->DrawInstanced(64, 2, 0, 0);
+          } else if (meta.stage == ShaderStage::DS || meta.stage == ShaderStage::HS) {
+            const uint32_t cp = std::max(1u, meta.inControlPoints);
+            ctx.cmd->IASetPrimitiveTopology(
+                static_cast<D3D_PRIMITIVE_TOPOLOGY>(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + cp - 1));
+            ctx.cmd->DrawInstanced(cp * 2, 1, 0, 0);
           } else {
             ctx.cmd->IASetPrimitiveTopology(meta.gsTopo);
             ctx.cmd->DrawInstanced(6, 1, 0, 0);
@@ -2582,7 +2939,8 @@ static CompareResult VerifyPair(WorkerCtx& ctx, const std::string& origPath, con
     }
 
     // Compare SO buffers
-    if (meta.stage == ShaderStage::VS || meta.stage == ShaderStage::GS) {
+    if (meta.stage == ShaderStage::VS || meta.stage == ShaderStage::GS ||
+        meta.stage == ShaderStage::DS || meta.stage == ShaderStage::HS) {
       for (int i = 0; i < 4; ++i) {
         if (!soBufs[i]) continue;
         CompareResult part;
