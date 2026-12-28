@@ -1289,4 +1289,28 @@ float4 eq_ps_interface(float4 col : COLOR0, float2 uv : TEXCOORD0) : SV_Target0
     float4 c = gLights[gIfaceIdx & 1u].Shade(a, uv);
     return c + b;
 }
+
+#elif defined(EQ_PS_40_DERIV)
+float4 eq_ps_40_deriv(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    float2 dx = ddx(uv * uv);
+    float2 dy = ddy(uv.yx * 2.0);
+    return float4(dx, dy);
+}
+
+#elif defined(EQ_GS_40_EMIT_CUT)
+struct Gs40In { float4 p : POSITION0; float2 uv : TEXCOORD0; };
+struct Gs40Out { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+[maxvertexcount(3)]
+void eq_gs_40_emit_cut(triangle Gs40In v[3], inout TriangleStream<Gs40Out> stream)
+{
+    Gs40Out o;
+    [unroll] for (uint i = 0; i < 3; ++i)
+    {
+        o.p = v[i].p + float4(0.1, -0.1, 0.0, 0.0);
+        o.uv = v[i].uv * 1.5;
+        stream.Append(o);
+    }
+    stream.RestartStrip();
+}
 #endif

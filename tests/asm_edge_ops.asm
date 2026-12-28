@@ -7,6 +7,10 @@ dcl_temps 9
 dcl_thread_group 1, 1, 1
 mov r0.xyzw, cb0[0].xyzw
 mov r1.xyzw, cb0[1].xyzw
+nop
+if_nz l(0)
+  abort
+endif
 // uaddc (4-lane + overflowing 2-lane with matching .xy masks and aliased src/dst)
 uaddc r2.xyzw, r3.xyzw, r0.xyzw, r1.xyzw
 uaddc r4.xy, r8.xy, r0.xyxx, l(0xffffffff, 1, 0, 0)

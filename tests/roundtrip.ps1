@@ -83,7 +83,9 @@ $cases = @(
     @("ds_5_0", "eq_ds_isoline"),
     @("ps_5_0", "eq_ps_earlyz"),
     @("ps_5_0", "eq_ps_depth_ge"),
-    @("ps_5_0", "eq_ps_interface")
+    @("ps_5_0", "eq_ps_interface"),
+    @("ps_4_0", "eq_ps_40_deriv"),
+    @("gs_4_0", "eq_gs_40_emit_cut")
 )
 $warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {
@@ -239,6 +241,19 @@ foreach ($mode in "full", "stripped") {
     if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
     $warpPairs.Add("$asmFile`t$asmFile.new.cso")
 }
+
+# Smoke-test additional CLI modes (-d, -x, --disassemble-ms, -j 2, -o).
+$cliDir = "$dir\cli_smoke"
+if (Test-Path -LiteralPath $cliDir) { Remove-Item -Recurse -Force -LiteralPath $cliDir }
+New-Item -ItemType Directory -Path $cliDir -Force | Out-Null
+& $Decompiler -d -o $cliDir "$dir\ps-ps_5_0-full.cso"
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$cliDir\ps-ps_5_0-full.asm")) { throw "CLI -d failed" }
+& $Decompiler -x -o $cliDir "$dir\ps-ps_5_0-full.cso"
+if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath "$cliDir\ps-ps_5_0-full.asm" -Raw) -notmatch '// 0000') { throw "CLI -x failed" }
+& $Decompiler --disassemble-ms -o $cliDir "$dir\ps-ps_5_0-full.cso"
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$cliDir\ps-ps_5_0-full.msasm")) { throw "CLI --disassemble-ms failed" }
+& $Decompiler -D -V -j 2 -o $cliDir "$dir\vs-vs_4_0-full.cso" "$dir\cs-cs_5_0-full.cso"
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$cliDir\vs-vs_4_0-full.hlsl") -or !(Test-Path -LiteralPath "$cliDir\cs-cs_5_0-full.hlsl")) { throw "CLI -D -V -j 2 -o failed" }
 
 if (Test-Path -LiteralPath $WarpVerify) {
     $pairsFile = "$dir\warp_pairs.tsv"
