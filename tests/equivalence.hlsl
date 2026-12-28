@@ -562,4 +562,110 @@ void eq_word_to_float_index(uint3 tid : SV_DispatchThreadID)
     }
     idxOut[tid.x] = v;
 }
+
+#elif defined(EQ_EVAL_AND_FMA)
+Texture2D<float4> evTex : register(t0);
+SamplerState evSamp : register(s0);
+
+float4 eq_eval_and_fma(float4 pos : SV_Position, float4 uv : TEXCOORD0) : SV_Target0
+{
+    float2 cUv = EvaluateAttributeCentroid(uv.xy);
+    float2 sUv = EvaluateAttributeAtSample(uv.xy, 0);
+    float2 snUv = EvaluateAttributeSnapped(uv.xy, int2(1, -1));
+    precise float f = mad(cUv.x, sUv.y, snUv.x);
+    float d = ddx_coarse(f) + ddx_fine(f) + ddy_coarse(f) + ddy_fine(f);
+    uint h = f32tof16(f + 0.5);
+    float hf = f16tof32(h);
+    float sc = (float)GetRenderTargetSampleCount();
+    float2 sp = GetRenderTargetSamplePosition(0);
+    float lod = evTex.CalculateLevelOfDetail(evSamp, cUv);
+    return float4(f + hf, d + lod, sc + sp.x, sp.y + cUv.y);
+}
+
+#elif defined(EQ_SWAPC_AND_INT_UAV)
+cbuffer SwapParams : register(b0)
+{
+    float4 fa;
+    float4 fb;
+    uint4 ia;
+    uint4 ib;
+};
+RWBuffer<int> intBuf : register(u0);
+RWTexture2D<int4> intTex : register(u1);
+RWStructuredBuffer<float4> swapFloatOut : register(u2);
+RWStructuredBuffer<uint4> swapIntOut : register(u3);
+
+[numthreads(8, 1, 1)]
+void eq_swapc_and_int_uav(uint3 tid : SV_DispatchThreadID)
+{
+    float4 a = fa + (float)tid.x;
+    float4 b = fb - (float)tid.x;
+    [flatten]
+    if ((tid.x & 1u) != 0u)
+    {
+        float4 tmp = a;
+        a = b;
+        b = tmp;
+    }
+    uint4 x = (ia + tid.x) & 7u;
+    uint4 y = (ib + tid.x * 2u) & 7u;
+    [flatten]
+    if ((tid.x & 2u) != 0u)
+    {
+        uint4 ut = x;
+        x = y;
+        y = ut;
+    }
+    int2 p = int2(tid.x, 0);
+    intBuf[tid.x] = (int)(x.x - y.x);
+    int prev = intBuf[tid.x];
+    intTex[p] = int4(prev, (int)x.y, -(int)y.z, (int)tid.x);
+    int4 loaded = intTex[p];
+    swapFloatOut[tid.x] = a + b * 0.5;
+    swapIntOut[tid.x] = x ^ y ^ (uint4)loaded;
+}
+
+#elif defined(EQ_SIGNED_ATOMICS)
+struct SignedStats
+{
+    int maxVal;
+    int minVal;
+    int sumVal;
+    uint uminVal;
+};
+cbuffer SignedAtomicParams : register(b0)
+{
+    int4 sVals;
+    uint4 uVals;
+};
+groupshared int gSigned[2];
+groupshared uint gUnsigned[1];
+RWStructuredBuffer<SignedStats> statsOut : register(u0);
+
+[numthreads(4, 1, 1)]
+void eq_signed_atomics(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    if (gtid.x == 0u)
+    {
+        gSigned[0] = -2147483648;
+        gSigned[1] = 2147483647;
+        gUnsigned[0] = 0x7fffffffu;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int v = sVals[gtid.x] - 10;
+    InterlockedMax(gSigned[0], v);
+    InterlockedMin(gSigned[1], -v);
+    InterlockedMin(gUnsigned[0], uVals[gtid.x]);
+    GroupMemoryBarrierWithGroupSync();
+    if (gtid.x == 0u)
+    {
+        statsOut[gid.x].maxVal = -100;
+        statsOut[gid.x].minVal = 100;
+        statsOut[gid.x].sumVal = 0;
+        InterlockedMax(statsOut[gid.x].maxVal, gSigned[0]);
+        InterlockedMin(statsOut[gid.x].minVal, gSigned[1]);
+        InterlockedAdd(statsOut[gid.x].sumVal, gSigned[0] + gSigned[1]);
+        statsOut[gid.x].uminVal = gUnsigned[0];
+    }
+}
 #endif

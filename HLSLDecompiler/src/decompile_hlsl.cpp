@@ -174,6 +174,8 @@ public:
 	map<int, string> mUAVType;
 	map<int, string> mGroupSharedTypes;
 	set<uint32_t> mAtomicUAVs;
+	set<uint32_t> mSignedAtomicUAVs;
+	set<uint32_t> mSignedAtomicTGSM;
 	set<pair<ResourceGroup, uint32_t>> mWordBuffers;
 	string mRuntimeInput;
 
@@ -1553,6 +1555,19 @@ public:
 	{
 		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
 		{
+			if (inst.eOpcode == OPCODE_ATOMIC_IMAX || inst.eOpcode == OPCODE_ATOMIC_IMIN ||
+				inst.eOpcode == OPCODE_IMM_ATOMIC_IMAX || inst.eOpcode == OPCODE_IMM_ATOMIC_IMIN)
+			{
+				const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
+				const Operand &target = inst.asOperands[immediate ? 1 : 0];
+				if (target.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
+					mSignedAtomicUAVs.insert(target.ui32RegisterNumber);
+				else if (target.eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY)
+					mSignedAtomicTGSM.insert(target.ui32RegisterNumber);
+			}
+		}
+		for (const Instruction &inst : shader->asPhase[MAIN_PHASE].ppsInst[0])
+		{
 			const bool immediate = inst.eOpcode >= OPCODE_IMM_ATOMIC_IADD && inst.eOpcode <= OPCODE_IMM_ATOMIC_UMIN;
 			const bool atomic = immediate || (inst.eOpcode >= OPCODE_ATOMIC_AND && inst.eOpcode <= OPCODE_ATOMIC_UMIN);
 			if (inst.eOpcode == OPCODE_LD || inst.eOpcode == OPCODE_LD_MS || inst.eOpcode == OPCODE_SAMPLE ||
@@ -1603,7 +1618,8 @@ public:
 			GetConstantBufferFromBindingPoint(group, slot, shader->sInfo, &layout);
 			if (!layout || !layout->ui32TotalSizeInBytes) throw runtime_error("Missing structured buffer stride");
 			string name = (uav ? mUAVNames : mTextureNames).at(slot);
-			string def = "struct " + name + "_t { uint val[" + to_string(layout->ui32TotalSizeInBytes / 4) + "]; };\n";
+			const char *wordType = (uav && mSignedAtomicUAVs.count(slot)) ? "int" : "uint";
+			string def = "struct " + name + "_t { " + wordType + " val[" + to_string(layout->ui32TotalSizeInBytes / 4) + "]; };\n";
 			mOutput.insert(mOutput.end(), def.begin(), def.end());
 			type->second.replace(type->second.find('<'), string::npos, "<" + name + "_t>");
 		}
@@ -4229,6 +4245,8 @@ public:
 			case OPCODE_SAMPLE_L: case OPCODE_SAMPLE_D: case OPCODE_SAMPLE_B:
 			case OPCODE_GATHER4: case OPCODE_GATHER4_C: case OPCODE_GATHER4_PO: case OPCODE_GATHER4_PO_C:
 			case OPCODE_LOD:
+			case OPCODE_EVAL_SAMPLE_INDEX: case OPCODE_EVAL_CENTROID: case OPCODE_EVAL_SNAPPED:
+			case OPCODE_SAMPLE_POS:
 				return true;
 			default:
 				return false;
@@ -4279,7 +4297,7 @@ public:
 		switch (opcode)
 		{
 			case OPCODE_SINCOS: case OPCODE_IMUL: case OPCODE_UMUL: case OPCODE_UDIV:
-			case OPCODE_UADDC: case OPCODE_USUBB:
+			case OPCODE_UADDC: case OPCODE_USUBB: case OPCODE_SWAPC:
 				return true;
 			default:
 				return false;
@@ -4297,6 +4315,7 @@ public:
 			case OPCODE_BREAK: case OPCODE_BREAKC: case OPCODE_CONTINUE: case OPCODE_CONTINUEC:
 			case OPCODE_RET: case OPCODE_RETC: case OPCODE_DISCARD:
 			case OPCODE_SYNC: case OPCODE_EMIT: case OPCODE_CUT: case OPCODE_EMITTHENCUT:
+			case OPCODE_EMIT_STREAM: case OPCODE_CUT_STREAM: case OPCODE_EMITTHENCUT_STREAM:
 			case OPCODE_STORE_UAV_TYPED: case OPCODE_STORE_RAW: case OPCODE_STORE_STRUCTURED:
 			case OPCODE_ATOMIC_AND: case OPCODE_ATOMIC_OR: case OPCODE_ATOMIC_XOR:
 			case OPCODE_ATOMIC_CMP_STORE: case OPCODE_ATOMIC_IADD:
@@ -4954,6 +4973,27 @@ public:
 					if (raw) movcNeedsBits[i] = true;
 					setDstKind(0, raw);
 				}
+				else if (op == OPCODE_SWAPC && inst.ui32NumOperands >= 5)
+				{
+					const uint8_t dmask0 = destLaneMask(inst.asOperands[0]);
+					const uint8_t dmask1 = destLaneMask(inst.asOperands[1]);
+					const uint8_t dmask = static_cast<uint8_t>(dmask0 | dmask1);
+					const bool raw3 = operandMayBeRaw(shader, inst.asOperands[3], dmask, rawMask, intCbufferSlots);
+					const bool raw4 = operandMayBeRaw(shader, inst.asOperands[4], dmask, rawMask, intCbufferSlots);
+					for (uint32_t d = 0; d < 2; ++d)
+					{
+						if (inst.asOperands[d].eType != OPERAND_TYPE_TEMP) continue;
+						const uint8_t dm = destLaneMask(inst.asOperands[d]);
+						if (raw3 && inst.asOperands[3].eType == OPERAND_TYPE_TEMP)
+							rawCopyEdges.push_back({ inst.asOperands[d].ui32RegisterNumber, dm, inst.asOperands[3].ui32RegisterNumber, inst.asOperands[3] });
+						if (raw4 && inst.asOperands[4].eType == OPERAND_TYPE_TEMP)
+							rawCopyEdges.push_back({ inst.asOperands[d].ui32RegisterNumber, dm, inst.asOperands[4].ui32RegisterNumber, inst.asOperands[4] });
+					}
+					const bool raw = raw3 || raw4;
+					if (raw) movcNeedsBits[i] = true;
+					setDstKind(0, raw);
+					setDstKind(1, raw);
+				}
 				else
 				{
 					for (uint32_t d = 0; d < firstSrc; ++d) setDstKind(d, true);
@@ -5437,7 +5477,9 @@ public:
 						ci(off).c_str(),
 						swiz_offset);
 				ret[component] = buffer;
-				types[component] = SVT_UINT;
+				const bool signedWord = (group == RGROUP_UAV && mSignedAtomicUAVs.count(texture->ui32RegisterNumber))
+					|| (group == (ResourceGroup)-1 && mSignedAtomicTGSM.count(texture->ui32RegisterNumber));
+				types[component] = signedWord ? SVT_INT : SVT_UINT;
 			}
 			return true;
 		}
@@ -5568,10 +5610,11 @@ public:
 				if (integer) integerOperand(op5, types[component] == SVT_UINT);
 				// FXC rejects unconditional stores to a fixed UAV word from a whole group (X3694).
 				// An exchange preserves every thread's store without choosing a new winning lane.
-				if (multiThreadGroup && !nestCount && shader->ui32MajorVersion >= 5 && types[component] == SVT_UINT &&
+				if (multiThreadGroup && !nestCount && shader->ui32MajorVersion >= 5 &&
+					(types[component] == SVT_UINT || types[component] == SVT_INT) &&
 					dst0.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && instr->asOperands[1].eType == OPERAND_TYPE_IMMEDIATE32 &&
 					instr->asOperands[2].eType == OPERAND_TYPE_IMMEDIATE32)
-					appendOutput(("  { uint _old; InterlockedExchange(" + translated[component] + ", " + op5 + ", _old); }\n").c_str());
+					appendOutput(("  { " + string(types[component] == SVT_INT ? "int" : "uint") + " _old; InterlockedExchange(" + translated[component] + ", " + op5 + ", _old); }\n").c_str());
 				else
 					appendOutput(("  " + translated[component] + " = " + op5 + ";\n").c_str());
 			}
@@ -5992,11 +6035,12 @@ public:
 					if (uav && strstr(statement, "_glc")) rw = "globallycoherent " + rw;
 					names[bufIndex] = name;
 					(uav ? mUAVType : mTextureType)[bufIndex] = rw + "StructuredBuffer<" + name + "_t>";
+					const char *wordType = (uav && mSignedAtomicUAVs.count(bufIndex)) ? "int" : "uint";
 					sprintf(buffer, "struct %c%d_t {\n"
-						"  uint val[%d];\n"
+						"  %s val[%d];\n"
 						"};\n"
 						"%sStructuredBuffer<%c%d_t> %c%d : register(%c%d);\n\n",
-						prefix, bufIndex, bufStride / 4, rw.c_str(),
+						prefix, bufIndex, wordType, bufStride / 4, rw.c_str(),
 						prefix, bufIndex, prefix, bufIndex, prefix, bufIndex);
 					mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
 					mCodeStartPos += strlen(buffer);
@@ -6036,9 +6080,10 @@ public:
 				// HLSL accepts the register(gN) syntax, but seems to disregard it, and
 				// doesn't matter anyway since these don't correspond to any externally
 				// bound resources. Use an inline type definition for conciseness:
-				mGroupSharedTypes[bufIndex] = "StructuredBuffer<uint>";
-				sprintf(buffer, "groupshared struct { uint val[%d]; } g%d[%d];\n",
-					bufStride / 4, bufIndex, bufCount);
+				const bool isSigned = mSignedAtomicTGSM.count(bufIndex) != 0;
+				mGroupSharedTypes[bufIndex] = isSigned ? "StructuredBuffer<int>" : "StructuredBuffer<uint>";
+				sprintf(buffer, "groupshared struct { %s val[%d]; } g%d[%d];\n",
+					isSigned ? "int" : "uint", bufStride / 4, bufIndex, bufCount);
 				mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
 				mCodeStartPos += strlen(buffer);
 			}
@@ -6103,8 +6148,10 @@ public:
 			else if (!strcmp(statement, "dcl_tgsm_raw"))
 			{
 				int bytes = atoi(op2);
-				mGroupSharedTypes[atoi(op1 + 1)] = "ByteAddressBuffer";
-				sprintf(buffer, "groupshared uint g%d[%d];\n", atoi(op1 + 1), bytes / 4);
+				int slot = atoi(op1 + 1);
+				const bool isSigned = mSignedAtomicTGSM.count(slot) != 0;
+				mGroupSharedTypes[slot] = "ByteAddressBuffer";
+				sprintf(buffer, "groupshared %s g%d[%d];\n", isSigned ? "int" : "uint", slot, bytes / 4);
 				mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
 				mCodeStartPos += strlen(buffer);
 			}
@@ -7037,7 +7084,9 @@ public:
 						string type = shared ? mGroupSharedTypes[slot] : mUAVType[slot];
 						bool raw = type.find("ByteAddressBuffer") != string::npos;
 						bool structured = type.find("StructuredBuffer") != string::npos;
-						bool signedValue = type.find("<int") != string::npos || opcode == OPCODE_ATOMIC_IMIN || opcode == OPCODE_ATOMIC_IMAX
+						bool signedTarget = type.find("<int") != string::npos
+							|| (shared ? mSignedAtomicTGSM.count(slot) != 0 : (!raw && mSignedAtomicUAVs.count(slot) != 0));
+						bool signedValue = signedTarget || opcode == OPCODE_ATOMIC_IMIN || opcode == OPCODE_ATOMIC_IMAX
 							|| opcode == OPCODE_IMM_ATOMIC_IMIN || opcode == OPCODE_IMM_ATOMIC_IMAX;
 						string method;
 						switch (opcode)
@@ -7738,22 +7787,48 @@ public:
 						removeBoolean(op2);
 						// FIXME: May need fixup for read from constant buffer of unidentified type
 						// Compute both results before committing either one, even for overlapping registers.
+						bool integer = currentInstIndex < movcNeedsBits.size() ? movcNeedsBits[currentInstIndex] : true;
+						if (!integer)
+						{
+							for (uint32_t d = 0; d < 2; ++d)
+							{
+								const Operand &dst = instr->asOperands[d];
+								if (dst.eType == OPERAND_TYPE_TEMP && (wordLaneMask(dst.ui32RegisterNumber) & destLaneMask(dst)))
+									integer = true;
+							}
+						}
 						strcpy_s(op13, op3);
 						strcpy_s(op14, op4);
 						strcpy_s(op15, op5);
-						applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
-						applySwizzle(op1, fixImm(op4, instr->asOperands[3]));
-						applySwizzle(op1, fixImm(op5, instr->asOperands[4]));
-						applySwizzle(op2, fixImm(op13, instr->asOperands[2]));
-						applySwizzle(op2, fixImm(op14, instr->asOperands[3]));
-						applySwizzle(op2, fixImm(op15, instr->asOperands[4]));
-						string type = "float" + swizCount(op1);
+						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true);
+						applySwizzle(op1, fixImm(op4, instr->asOperands[3], integer), integer, true);
+						applySwizzle(op1, fixImm(op5, instr->asOperands[4], integer), integer, true);
+						applySwizzle(op2, fixImm(op13, instr->asOperands[2], true), true);
+						applySwizzle(op2, fixImm(op14, instr->asOperands[3], integer), integer, true);
+						applySwizzle(op2, fixImm(op15, instr->asOperands[4], integer), integer, true);
+						auto bits = [&](char *value, const Operand &operand) {
+							return operand.eType == OPERAND_TYPE_IMMEDIATE32 ? ci(convertToUInt(value)) : "asuint(" + ci(value) + ")";
+						};
+						string type = (integer ? "uint" : "float") + swizCount(op1);
 						appendOutput("  {\n");
-						sprintf(buffer, "  %s _swap = asuint(%s) ? %s : %s;\n", type.c_str(), ci(op3).c_str(), ci(op5).c_str(), ci(op4).c_str());
-						appendOutput(buffer);
-						sprintf(buffer, "  %s = asuint(%s) ? %s : %s;\n", writeTarget(op2), ci(op13).c_str(), ci(op14).c_str(), ci(op15).c_str());
-						appendOutput(buffer);
-						sprintf(buffer, "  %s = _swap;\n", writeTarget(op1));
+						if (integer)
+						{
+							sprintf(buffer, "  %s _swap = asuint(%s) ? %s : %s;\n", type.c_str(), ci(op3).c_str(),
+								bits(op5, instr->asOperands[4]).c_str(), bits(op4, instr->asOperands[3]).c_str());
+							appendOutput(buffer);
+							sprintf(buffer, "  %s = asfloatbits(asuint(%s) ? %s : %s);\n", writeTarget(op2), ci(op13).c_str(),
+								bits(op14, instr->asOperands[3]).c_str(), bits(op15, instr->asOperands[4]).c_str());
+							appendOutput(buffer);
+							sprintf(buffer, "  %s = asfloatbits(_swap);\n", writeTarget(op1));
+						}
+						else
+						{
+							sprintf(buffer, "  %s _swap = asuint(%s) ? %s : %s;\n", type.c_str(), ci(op3).c_str(), ci(op5).c_str(), ci(op4).c_str());
+							appendOutput(buffer);
+							sprintf(buffer, "  %s = asuint(%s) ? %s : %s;\n", writeTarget(op2), ci(op13).c_str(), ci(op14).c_str(), ci(op15).c_str());
+							appendOutput(buffer);
+							sprintf(buffer, "  %s = _swap;\n", writeTarget(op1));
+						}
 						appendOutput(buffer);
 						appendOutput("  }\n");
 						break;
@@ -7979,8 +8054,9 @@ public:
 							if (store)
 							{
 								string value = textureOperand(op3, instr->asOperands[2], mask, true);
+								const char *castFn = mSignedAtomicTGSM.count(slot) ? "asint(" : "asuint(";
 								for (int i = 0; i < width; ++i)
-									appendOutput(("  " + index + " + " + to_string(i) + "] = asuint(" + value + ")." + mask[i + 1] + ";\n").c_str());
+									appendOutput(("  " + index + " + " + to_string(i) + "] = " + castFn + value + ")." + mask[i + 1] + ";\n").c_str());
 							}
 							else
 							{
@@ -8530,12 +8606,14 @@ public:
 						convertToInt(op3);
 						sprintf(buffer, "  %s = EvaluateAttributeAtSample(%s, %s);\n", writeTarget(op1), op2, op3);
 						appendOutput(buffer);
+						removeBoolean(op1);
 						break;
 					case OPCODE_EVAL_CENTROID:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
 						sprintf(buffer, "  %s = EvaluateAttributeCentroid(%s);\n", writeTarget(op1), op2);
 						appendOutput(buffer);
+						removeBoolean(op1);
 						break;
 					case OPCODE_EVAL_SNAPPED:
 						remapTarget(op1);
@@ -8544,6 +8622,7 @@ public:
 						convertToInt(op3);
 						sprintf(buffer, "  %s = EvaluateAttributeSnapped(%s, %s);\n", writeTarget(op1), op2, op3);
 						appendOutput(buffer);
+						removeBoolean(op1);
 						break;
 
 					case OPCODE_DERIV_RTX_COARSE:
