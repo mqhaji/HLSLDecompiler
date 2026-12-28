@@ -12,3 +12,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Subdirectory
 add_subdirectory(HLSLDecompiler)
+
+add_executable(warp_verify tests/warp_verify.cpp)
+target_link_libraries(warp_verify PRIVATE d3d12.lib dxgi.lib d3dcompiler.lib)
+set_target_properties(warp_verify PROPERTIES
+    CXX_STANDARD 14
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)

@@ -1,6 +1,7 @@
 param(
     [string]$Decompiler = "$PSScriptRoot\..\bin\Release\CMD_Decompiler.exe",
-    [string]$Fxc = "fxc.exe"
+    [string]$Fxc = "fxc.exe",
+    [string]$WarpVerify = "$PSScriptRoot\..\bin\Release\warp_verify.exe"
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,23 +41,43 @@ $cases = @(
     @("ps_5_0", "tiledStatusTest"),
     @("gs_5_0", "multiStreamGS"),
     @("ps_5_1", "rovTest"),
-    @("ps_5_1", "unboundedTable")
+    @("ps_5_1", "unboundedTable"),
+    @("ps_5_0", "eq_float_math"),
+    @("cs_5_0", "eq_int_bitops"),
+    @("cs_5_0", "eq_flow_and_splits"),
+    @("cs_5_0", "eq_double_ops"),
+    @("ps_5_0", "eq_textures_all"),
+    @("cs_5_0", "eq_uav_tgsm_atomics"),
+    @("vs_5_0", "eq_vs_packed"),
+    @("ps_5_0", "eq_ps_mrt_depth"),
+    @("gs_5_0", "eq_gs_multistream"),
+    @("ps_5_1", "eq_sm51_spaces"),
+    @("ps_5_1", "eq_sm51_unbounded"),
+    @("ps_5_1", "eq_sm51_rov"),
+    @("cs_5_1", "eq_sm51_minprec"),
+    @("ps_5_0", "eq_sm51_tiled")
 )
+$warpPairs = New-Object System.Collections.Generic.List[string]
 foreach ($case in $cases) {
     $profile, $entry = $case
-    $source = if ($entry.Length -eq 2) { "roundtrip.hlsl" } else { "edgecases.hlsl" }
+    $source = if ($entry.StartsWith("eq_")) { "equivalence.hlsl" } elseif ($entry.Length -eq 2) { "roundtrip.hlsl" } else { "edgecases.hlsl" }
     foreach ($mode in "full", "stripped") {
         $file = "$dir\$entry-$profile-$mode.cso"
         $flags = @()
         if ($mode -eq "stripped") { $flags += "/Qstrip_reflect" }
         if ($entry -eq "combinedSampler") { $flags += "/Gec", "/DLEGACY_SAMPLER=1" }
         if ($entry -eq "cs") { $flags += "/DCOMPUTE=1" }
-        if ($profile.EndsWith("_5_1")) { $flags += "/DMODEL51=1" }
-        if ($entry -eq "doubleTest") { $flags += "/DDOUBLE_TEST=1" }
-        if ($entry -eq "tiledStatusTest") { $flags += "/DTILED_STATUS_TEST=1" }
-        if ($entry -eq "multiStreamGS") { $flags += "/DMULTISTREAM_GS=1" }
-        if ($entry -eq "rovTest") { $flags += "/DROV_TEST=1" }
-        if ($entry -eq "unboundedTable") { $flags += "/DUNBOUNDED_TABLE=1", "/enable_unbounded_descriptor_tables" }
+        if ($entry.StartsWith("eq_")) {
+            $flags += "/D$($entry.ToUpper())=1"
+            if ($entry -eq "eq_sm51_unbounded") { $flags += "/enable_unbounded_descriptor_tables" }
+        } else {
+            if ($profile.EndsWith("_5_1")) { $flags += "/DMODEL51=1" }
+            if ($entry -eq "doubleTest") { $flags += "/DDOUBLE_TEST=1" }
+            if ($entry -eq "tiledStatusTest") { $flags += "/DTILED_STATUS_TEST=1" }
+            if ($entry -eq "multiStreamGS") { $flags += "/DMULTISTREAM_GS=1" }
+            if ($entry -eq "rovTest") { $flags += "/DROV_TEST=1" }
+            if ($entry -eq "unboundedTable") { $flags += "/DUNBOUNDED_TABLE=1", "/enable_unbounded_descriptor_tables" }
+        }
         & $Fxc /nologo /T $profile /E $entry @flags /Fc "$file.asm" /Fo $file "$PSScriptRoot\$source"
         if ($LASTEXITCODE -ne 0) { throw "Failed to compile $file" }
         & $Decompiler -D -V $file
@@ -64,9 +85,10 @@ foreach ($case in $cases) {
 
         $path = [IO.Path]::ChangeExtension($file, "hlsl")
         $optFlags = @()
-        if ($entry -eq "unboundedTable") { $optFlags += "/enable_unbounded_descriptor_tables" }
+        if ($entry -eq "unboundedTable" -or $entry -eq "eq_sm51_unbounded") { $optFlags += "/enable_unbounded_descriptor_tables" }
         & $Fxc /nologo /T $profile /O3 @optFlags /Fc "$file.new.asm" /Fo "$file.new.cso" $path
         if ($LASTEXITCODE -ne 0) { throw "Failed to optimize $path" }
+        $warpPairs.Add("$file`t$file.new.cso")
         $signature = Get-ShaderSignature "$file.asm"
         if (!$signature -and !$profile.StartsWith("cs_")) { throw "No signature in $file.asm" }
         if ($signature -ne (Get-ShaderSignature "$file.new.asm")) {
@@ -79,7 +101,7 @@ foreach ($case in $cases) {
         if ($hlsl -match "Created with 3Dmigoto|#define cmp\s+-|\n  return;\s*}\s*$") {
             throw "Unexpected header, comparison macro or trailing return in $file"
         }
-        if ($entry -eq "outline" -and $mode -eq "full" -and $hlsl -notmatch '-float2\(outlineThinFade\.x, outlineThinMax\)') {
+        if ($entry -eq "outline" -and $mode -eq "full" -and $hlsl -notmatch '-\s*float2\(outlineThinFade\.x, outlineThinMax\)') {
             throw "Lost a lane in the packed constant buffer swizzle in $file"
         }
         if ($entry -eq "ps" -and $mode -eq "full" -and ($hlsl -cnotmatch 'SamplerState linearSampler :' -or $hlsl -cnotmatch 'source\.Sample\(linearSampler,' -or $hlsl -cnotmatch 'cbuffer Params :')) {
@@ -110,12 +132,16 @@ foreach ($case in $cases) {
             if ($hlsl -match '\buint4\s+r') { throw "Over-promoted float branch temp to uint4 in $file" }
             if ($hlsl -match 'asfloatbits\(\s*asuint\(') { throw "Wrapped float movc in asfloatbits in $file" }
             if ($hlsl -match 'float3\(0\.03125,0\.03125,0\.03125\)') { throw "Failed to collapse scalar broadcast literal in $file" }
+            if ($hlsl -match '\+ -') { throw "Emitted '+ -' instead of '-' in $file" }
+            if ($hlsl -match '#define cmp') { throw "Did not fuse dead-after-use comparison in $file" }
         }
         if ($entry -eq "cleanThreadId") {
             if ($hlsl -notmatch 'uint3\s+\w+\s*:\s*SV_DispatchThreadID') { throw "Did not emit native uint3 SV_DispatchThreadID in $file" }
             if ($hlsl -match 'in_vThreadID|float3\s+vThreadID\s*=\s*asfloatbits') { throw "Wrapped SV_DispatchThreadID in asfloatbits in $file" }
             if ($hlsl -match '\buint4\s+r') { throw "Over-promoted block-local integer index temp to uint4 in $file" }
             if ($hlsl -match 'float3\(0\.03125,0\.03125,0\.03125\)') { throw "Failed to collapse scalar broadcast literal in $file" }
+            if ($hlsl -match '\[asint\(vThreadID') { throw "Emitted redundant asint() on native uint subscript in $file" }
+            if ($hlsl -match '#define cmp') { throw "Did not fuse dead-after-use comparison in $file" }
         }
         if ($entry -eq "msadTest" -and $hlsl -notmatch 'msad4\(') {
             throw "Did not emit msad4 in $file"
@@ -154,4 +180,11 @@ if (!$annotated.StartsWith($plain) -or $plain.Contains("Embedded source:") -or $
 }
 if ($annotated.Substring($plain.Length) -match '(?m)^(?!//)[^\r\n]') {
     throw "Embedded shader source escaped its comments"
+}
+
+if (Test-Path -LiteralPath $WarpVerify) {
+    $pairsFile = "$dir\warp_pairs.tsv"
+    $warpPairs | Set-Content -LiteralPath $pairsFile -Encoding ascii
+    & $WarpVerify --batch $pairsFile --jobs 1 --low-priority --log "$dir\warp_verify.log"
+    if ($LASTEXITCODE -ne 0) { throw "D3D12 WARP 1:1 equivalence check failed" }
 }

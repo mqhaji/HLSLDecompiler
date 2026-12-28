@@ -1,0 +1,526 @@
+// Comprehensive SM 4.0 / 5.0 / 5.1 1:1 runtime equivalence test suite.
+// Each entry point is compiled with FXC (full + stripped), decompiled,
+// recompiled, and executed side-by-side against the original bytecode on D3D12 WARP.
+
+#if defined(EQ_FLOAT_MATH)
+cbuffer FloatParams : register(b0)
+{
+    float4 fa;
+    float4 fb;
+};
+
+float4 eq_float_math(float4 p : SV_Position, float4 v : TEXCOORD0) : SV_Target0
+{
+    float4 a = v + fa * 0.5;
+    float4 b = fb - v * 0.25;
+    float4 t = 0;
+    t.x = sin(a.x) + cos(b.x) + exp2(clamp(a.y, -4.0, 4.0));
+    t.y = log2(max(abs(a.z), 0.001)) + rsqrt(max(abs(b.y), 0.001)) + sqrt(max(b.z, 0.0));
+    t.z = rcp(max(abs(b.w), 0.1)) + frac(a.w) + floor(a.x) + ceil(b.x) + trunc(a.y) + round(b.y);
+    t.w = saturate(dot(a.xyz, b.xyz)) + f16tof32(f32tof16(a.x * 1.5)) + abs(-b.z);
+
+    // Precise math to verify precise scoping doesn't alter semantics
+    precise float px = (a.x * b.x) + (a.y * b.y);
+    t.x += px * 0.125;
+
+    // Deliberate NaN / comparison / movc / fused-cmp checks
+    float maybeNan = (p.x < 4.0) ? sqrt(-1.0) : (a.x - b.x);
+    float c1 = (maybeNan == 0.0) ? 1.0 : -1.0;
+    float c2 = (maybeNan != 0.0) ? 2.0 : -2.0;
+    float c3 = (maybeNan < 0.5) ? 3.0 : -3.0;
+    float c4 = (maybeNan >= 0.5) ? 4.0 : -4.0;
+    float c5 = 0.0;
+    [branch] if (!(maybeNan < 1.0)) c5 = 5.0;
+    [branch] if (a.x < b.x) c5 += 0.5;
+    else c5 -= 0.25;
+
+    return t + float4(c1, c2, c3, c4) * 0.1 + c5;
+}
+
+#elif defined(EQ_INT_BITOPS)
+cbuffer IntParams : register(b0)
+{
+    int4 ia;
+    uint4 ua;
+    int shiftAmt;
+    uint msadRef;
+};
+RWStructuredBuffer<uint4> intOut : register(u0);
+
+[numthreads(8, 1, 1)]
+void eq_int_bitops(uint3 tid : SV_DispatchThreadID)
+{
+    int idx = (int)tid.x;
+    int sA = ia.x - idx * 3 - 5; // includes negatives
+    int sB = ia.y + (idx & 3) + 1;
+    uint uA = ua.x ^ (tid.x * 0x01030507u);
+    uint uB = (ua.y | 1u) + tid.x;
+    uint sh = (uint)((shiftAmt + idx) & 15);
+
+    // 32x32->64 signed and unsigned multiply (hi + lo)
+    int2 imulHiLo;
+    imulHiLo.x = sA * sB;
+    // Signed & unsigned div/rem (guard nonzero divisor)
+    int dS = (sB == 0) ? 3 : sB;
+    uint dU = (uB == 0u) ? 5u : uB;
+    int qS = sA / dS;
+    int rS = sA % dS;
+    uint qU = uA / dU;
+    uint rU = uA % dU;
+
+    // Signed arithmetic shift (negative) vs unsigned logical shift
+    int negVal = -1234567 - idx * 997;
+    int sar = negVal >> sh;
+    uint shr = asuint(negVal) >> sh;
+    uint shl = uA << sh;
+
+    // Bitfield insert / extract (signed sign-extend & unsigned)
+    uint width = 5u + (tid.x & 7u);
+    uint offset = 2u + (tid.x & 3u);
+    // Use bitfield emulation via HLSL intrinsics / masks -> FXC lowers to bfi/ubfe/ibfe
+    uint mask = ((1u << width) - 1u) << offset;
+    uint bfiVal = (uA & ~mask) | ((uB << offset) & mask);
+    uint ubfeVal = (bfiVal >> offset) & ((1u << width) - 1u);
+    int ibfeVal = ((int)(bfiVal << (32u - width - offset))) >> (32u - width);
+
+    // Bit scan intrinsics (including 0 and ~0 edge cases)
+    uint testBits = (tid.x == 0u) ? 0u : ((tid.x == 1u) ? ~0u : (uA ^ (1u << (tid.x + 3u))));
+    int fbhU = firstbithigh(testBits);
+    int fbl = firstbitlow(testBits);
+    int fbhS = firstbithigh((tid.x == 2u) ? -1 : negVal);
+    uint rev = reversebits(testBits);
+    uint cnt = countbits(testBits);
+
+    // msad4
+    uint4 m = msad4(msadRef ^ tid.x, uint2(uA, uB), uint4(tid.x, 1u, 2u, 3u));
+
+    // Float <-> int <-> uint conversions
+    float f = (float)sA * 0.375 - (float)uB * 0.125;
+    int f2i = (int)f;
+    uint f2u = (uint)max(f, 0.0);
+
+    uint base = tid.x * 4u;
+    intOut[base + 0u] = uint4(asuint(imulHiLo.x), asuint(qS ^ rS), qU ^ rU, asuint(sar) ^ shr);
+    intOut[base + 1u] = uint4(shl, bfiVal, ubfeVal, asuint(ibfeVal));
+    intOut[base + 2u] = uint4(asuint(fbhU), asuint(fbl), asuint(fbhS), rev ^ cnt);
+    intOut[base + 3u] = m ^ uint4(asuint(f2i), f2u, asuint(f), uA + uB);
+}
+
+#elif defined(EQ_FLOW_AND_SPLITS)
+cbuffer FlowParams : register(b0)
+{
+    uint loopCount;
+    uint switchKey;
+    float4 bias;
+    int4 selFlags;
+};
+RWByteAddressBuffer flowOut : register(u0);
+groupshared uint gWords[16];
+
+[numthreads(8, 1, 1)]
+void eq_flow_and_splits(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    uint n = min(loopCount, 8u);
+
+    // Early return on odd thread group edge? Keep deterministic output per thread
+    uint accU = gi * 3u;
+    float3 accF = bias.xyz * (float)(gi + 1u);
+
+    // Switch with fallthrough and default
+    uint key = (switchKey + gi) & 7u;
+    [branch] switch (key)
+    {
+        case 0u:
+            accU += 11u;
+            accF.x += 1.5;
+            break;
+        case 1u:
+        case 2u:
+            accU ^= 0x55u;
+            accF.y *= 1.25;
+            break;
+        case 3u:
+            accU += 7u;
+            break;
+        case 4u:
+            accU += 13u;
+            accF.z -= 0.75;
+            break;
+        default:
+            accU += key * 2u;
+            break;
+    }
+
+    // CB-bounded loop + GroupMemoryBarrierWithGroupSync (tests X4026 safety too)
+    uint initSlot = (gi == 0u) ? 1u : 0u;
+    if (gi == 0u)
+    {
+        [loop] for (uint i = 0u; i < n; ++i)
+            gWords[i] = i * 5u + initSlot;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Indexed temp array + break/continue + mixed float/uint live lanes
+    float4 arr[4] = (float4[4])0;
+    [loop] for (uint k = 0u; k < 4u; ++k)
+    {
+        if (k == 2u && (gi & 1u) != 0u) continue;
+        arr[k] = float4(accF, (float)(accU + k)) * 0.25;
+        if (k == 3u && n == 0u) break;
+    }
+
+    // movc selecting small raw integers across branches
+    uint rawFlag = (selFlags.x != 0) ? 1u : 0u;
+    [branch] if ((gi & 2u) != 0u)
+        rawFlag = (selFlags.y != 0) ? 2u : 3u;
+    else
+        rawFlag = (accU > 20u) ? 1u : 0u;
+
+    // Combine float and raw int results into byte address buffer
+    float3 blended = accF + arr[rawFlag & 3u].xyz;
+    uint outWord = rawFlag ^ accU ^ (n > 0u ? gWords[gi % n] : 0u);
+    uint addr = tid.x * 16u;
+    flowOut.Store4(addr, uint4(asuint(blended.x), asuint(blended.y), asuint(blended.z), outWord));
+}
+
+#elif defined(EQ_DOUBLE_OPS)
+cbuffer DoubleParams : register(b0)
+{
+    double da;
+    double db;
+    double2 dc;
+    double dHalf;
+    double dMinusEighth;
+    double dEps;
+    double dFallback;
+    uint2 dBits;
+    int dInt;
+    uint dUint;
+};
+RWStructuredBuffer<double2> dOut : register(u0);
+RWStructuredBuffer<uint4> dMeta : register(u1);
+
+[numthreads(4, 1, 1)]
+void eq_double_ops(uint3 tid : SV_DispatchThreadID)
+{
+    double k = (double)(tid.x + 1u) * dHalf;
+    double x = (da + k) + db;
+    double y = x * (da + dMinusEighth);
+    double z = fma(x, db, y);
+    double w = x / ((abs(db) < dEps) ? dFallback : db);
+    double r = rcp((abs(da) < dEps) ? (dFallback + dHalf) : da);
+    double mn = min(x, y);
+    double mx = max(x, y);
+    double dfromf = (double)asfloat(dUint ^ (tid.x * 1024u));
+    double dfromi = (double)(dInt - (int)tid.x);
+    double dfromu = (double)(dUint + tid.x);
+    double dfromb = asdouble(dBits.x ^ tid.x, dBits.y);
+    double sel = (x < y) ? z : ((x >= w) ? mn : ((x == mx) ? r : ((x != dfromb) ? dfromf : (dfromi + dfromu))));
+    double2 pair = double2(sel, dfromb + dc.x - dc.y);
+    dOut[tid.x] = pair;
+    dMeta[tid.x] = uint4((uint)(int)sel, (uint)w, asuint((float)sel), asuint((float)r));
+}
+
+#elif defined(EQ_TEXTURES_ALL)
+Texture1D<float4> t1d : register(t0);
+Texture1DArray<float4> t1da : register(t1);
+Texture2D<float4> t2d : register(t2);
+Texture2DArray<float4> t2da : register(t3);
+Texture3D<float4> t3d : register(t4);
+TextureCube<float4> tcube : register(t5);
+Texture2D<uint4> t2du : register(t6);
+Texture2D<int4> t2di : register(t7);
+Buffer<float4> tbuf : register(t8);
+SamplerState sLin : register(s0);
+SamplerComparisonState sCmp : register(s1);
+
+float4 eq_textures_all(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    int2 ip = int2(pos.xy) & 15;
+    float4 acc = 0;
+    acc += t1d.Sample(sLin, uv.x);
+    acc += t1da.Sample(sLin, float2(uv.x, 1.0));
+    acc += t2d.Sample(sLin, uv, int2(1, -1));
+    acc += t2d.SampleBias(sLin, uv, 0.5);
+    acc += t2d.SampleLevel(sLin, uv, 1.0);
+    acc += t2d.SampleGrad(sLin, uv, ddx(uv), ddy(uv));
+    acc += t2d.SampleCmp(sCmp, uv, 0.5);
+    acc += t2d.SampleCmpLevelZero(sCmp, uv, 0.4);
+    acc += t2d.GatherRed(sLin, uv);
+    acc += t2d.GatherGreen(sLin, uv);
+    acc += t2d.GatherBlue(sLin, uv);
+    acc += t2d.GatherAlpha(sLin, uv);
+    acc += t2d.GatherCmpRed(sCmp, uv, 0.5);
+    acc += t2da.Sample(sLin, float3(uv, 2.0));
+    acc += t3d.Sample(sLin, float3(uv, uv.x));
+    acc += tcube.Sample(sLin, float3(uv * 2.0 - 1.0, 1.0));
+    acc += t2d.Load(int3(ip, 0), int2(0, 0));
+    acc += float4(t2du.Load(int3(ip, 0))) * 0.01;
+    acc += float4(t2di.Load(int3(ip, 0))) * 0.01;
+    acc += tbuf.Load(ip.x);
+
+    uint w, h, mips;
+    t2d.GetDimensions(0, w, h, mips);
+    float lod = t2d.CalculateLevelOfDetail(sLin, uv);
+    acc += float4((float)w, (float)h, (float)mips, lod) * 0.01;
+
+    clip(uv.x + uv.y - 0.1);
+    return acc;
+}
+
+#elif defined(EQ_UAV_TGSM_ATOMICS)
+RWTexture2D<uint> uTex2D : register(u0);
+RWTexture3D<float4> uTex3D : register(u1);
+RWBuffer<uint> uBuf : register(u2);
+RWByteAddressBuffer uRaw : register(u3);
+struct Elem { uint a; uint b; };
+RWStructuredBuffer<Elem> uStruct : register(u4);
+AppendStructuredBuffer<uint> uAppend : register(u5);
+ConsumeStructuredBuffer<uint> uConsume : register(u6);
+groupshared uint gsRaw[64];
+
+[numthreads(8, 1, 1)]
+void eq_uav_tgsm_atomics(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    uint x = tid.x & 15u;
+    uint y = (tid.y & 7u) * 2u;
+
+    // Deterministic per-thread writes + TGSM reduction
+    gsRaw[gi] = (tid.x + 1u) * 7u;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u)
+    {
+        uint sum = 0u;
+        for (uint i = 0u; i < 8u; ++i) sum += gsRaw[i];
+        InterlockedAdd(uBuf[0], sum);
+        InterlockedMin(uBuf[1], sum);
+        InterlockedMax(uBuf[2], sum);
+        InterlockedAnd(uBuf[3], sum | 0xF0F0u);
+        InterlockedOr(uBuf[4], sum);
+        InterlockedXor(uBuf[5], sum);
+    }
+
+    // Per-thread non-racy InterlockedExchange / CompareExchange
+    uint prev = 0u;
+    InterlockedExchange(uTex2D[uint2(x, y)], tid.x * 3u + 1u, prev);
+    uint orig = 0u;
+    InterlockedCompareExchange(uTex2D[uint2(x, y + 1u)], prev, 99u, orig);
+
+    // Raw byte address Load/Store 1..4 (disjoint per thread)
+    uint slot = tid.y * 16u + tid.x;
+    uint addr = (slot & 7u) * 16u;
+    uint4 rv = uRaw.Load4(addr);
+    uRaw.Store(256u + slot * 4u, rv.x ^ prev ^ orig);
+    uRaw.Store2(512u + slot * 8u, uint2(rv.y, prev));
+    uRaw.Store3(1024u + slot * 16u, uint3(rv.z, orig, tid.x));
+    uRaw.Store4(2048u + slot * 16u, rv + uint4(1u, 2u, 3u, 4u));
+
+    // RWStructuredBuffer & RWTexture3D (disjoint per thread)
+    Elem e;
+    e.a = prev + tid.x;
+    e.b = orig ^ (tid.x * 5u);
+    uStruct[slot] = e;
+    uTex3D[uint3(x & 7u, (y + ((tid.x >> 3) & 1u)) & 7u, tid.x & 7u)] = float4(e.a, e.b, prev, orig) * 0.125;
+
+    // Single-thread Consume + Append keeps counter updates 100% deterministic
+    if (tid.x == 0u && tid.y == 0u)
+    {
+        uint v = uConsume.Consume();
+        uAppend.Append(v ^ 0xA5A5u);
+    }
+}
+
+#elif defined(EQ_VS_PACKED)
+cbuffer VSParams : register(b0)
+{
+    row_major float3x4 xform[3] : packoffset(c0);
+    column_major float4x4 proj : packoffset(c12);
+    bool useAlt : packoffset(c16.x);
+    float3 tint : packoffset(c16.y);
+    uint matIdx : packoffset(c17.x);
+};
+
+struct VSIn
+{
+    float4 pos : POSITION;
+    float3 nrm : NORMAL;
+    uint4 ids : BLENDINDICES;
+    uint vid : SV_VertexID;
+    uint iid : SV_InstanceID;
+};
+
+struct VSOut
+{
+    float4 pos : SV_Position;
+    float clip0 : SV_ClipDistance0;
+    nointerpolation uint packedId : TEXCOORD0;
+    nointerpolation int signedId : TEXCOORD1;
+    float3 col : COLOR0;
+    float2 uv : TEXCOORD2;
+};
+
+VSOut eq_vs_packed(VSIn i)
+{
+    VSOut o;
+    uint mi = (matIdx + i.iid) % 3u;
+    float3 w = mul(xform[mi], float4(i.pos.xyz, 1.0));
+    o.pos = mul(proj, float4(w, 1.0));
+    o.clip0 = dot(w, tint);
+    o.packedId = i.vid ^ (i.iid << 8) ^ i.ids.x;
+    o.signedId = (int)i.vid - (int)i.ids.y;
+    o.col = useAlt ? (i.nrm * tint) : (w * 0.25);
+    o.uv = i.pos.xy + float2(i.iid, i.vid) * 0.01;
+    return o;
+}
+
+#elif defined(EQ_PS_MRT_DEPTH)
+struct PSOut
+{
+    float4 c0 : SV_Target0;
+    uint4 c1 : SV_Target1;
+    int4 c2 : SV_Target2;
+    float depth : SV_Depth;
+    uint cov : SV_Coverage;
+};
+
+PSOut eq_ps_mrt_depth(float4 pos : SV_Position, float2 uv : TEXCOORD0, bool front : SV_IsFrontFace)
+{
+    clip(uv.x - 0.05);
+    PSOut o;
+    o.c0 = float4(uv, pos.z, front ? 1.0 : 0.0);
+    uint ix = (uint)pos.x;
+    uint iy = (uint)pos.y;
+    o.c1 = uint4(ix, iy, ix ^ iy, front ? 7u : 3u);
+    o.c2 = int4((int)ix - 8, (int)iy - 8, front ? 5 : -5, (int)(ix + iy) - 16);
+    o.depth = saturate(uv.x * 0.5 + 0.25);
+    o.cov = front ? 1u : 0u;
+    return o;
+}
+
+#elif defined(EQ_GS_MULTISTREAM)
+struct GSIn { float4 pos : SV_Position; uint id : TEXCOORD0; };
+struct Stream0 { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct Stream1 { uint id : TEXCOORD0; int tag : TEXCOORD1; };
+
+[maxvertexcount(6)]
+void eq_gs_multistream(point GSIn inp[1], inout PointStream<Stream0> s0, inout PointStream<Stream1> s1)
+{
+    Stream0 a;
+    a.pos = inp[0].pos;
+    a.uv = inp[0].pos.xy * 0.5 + 0.5;
+    s0.Append(a);
+    a.pos.x += 0.25;
+    s0.Append(a);
+    s0.RestartStrip();
+
+    Stream1 b;
+    b.id = inp[0].id ^ 0x13u;
+    b.tag = (int)inp[0].id - 4;
+    s1.Append(b);
+    s1.RestartStrip();
+}
+
+#elif defined(EQ_SM51_SPACES)
+struct SpaceParam { float4 tint; };
+ConstantBuffer<SpaceParam> cbArr[4] : register(b0, space1);
+Texture2D<float4> texArr[4] : register(t2, space2);
+SamplerState sampArr[2] : register(s1, space3);
+
+float4 eq_sm51_spaces(float2 uv : TEXCOORD0, uint idx : TEXCOORD1) : SV_Target0
+{
+    uint i = idx & 3u;
+    uint s = idx & 1u;
+    return texArr[NonUniformResourceIndex(i)].Sample(sampArr[NonUniformResourceIndex(s)], uv)
+         * cbArr[NonUniformResourceIndex(i)].tint;
+}
+
+#elif defined(EQ_SM51_UNBOUNDED)
+struct UnbC { float4 scale; };
+ConstantBuffer<UnbC> uCbs[] : register(b0, space2);
+Texture2D<float4> uTexs[] : register(t0, space2);
+SamplerState uSamps[] : register(s0, space2);
+
+float4 eq_sm51_unbounded(float2 uv : TEXCOORD0, uint idx : TEXCOORD1) : SV_Target0
+{
+    uint i = idx & 7u;
+    return uTexs[NonUniformResourceIndex(i)].Sample(uSamps[NonUniformResourceIndex(i)], uv)
+         * uCbs[NonUniformResourceIndex(i)].scale;
+}
+
+#elif defined(EQ_SM51_ROV)
+RasterizerOrderedTexture2D<float4> rTex : register(u0);
+RasterizerOrderedBuffer<uint> rBuf : register(u1);
+RasterizerOrderedByteAddressBuffer rRaw : register(u2);
+struct RElem { uint v; };
+RasterizerOrderedStructuredBuffer<RElem> rStruct : register(u3);
+
+void eq_sm51_rov(float4 pos : SV_Position, uint inner : SV_InnerCoverage, out float4 o : SV_Target0, out uint sref : SV_StencilRef)
+{
+    int2 p = int2(pos.xy) & 15;
+    float4 cur = rTex[p];
+    rTex[p] = cur + float4(0.25, 0.5, 0.75, 1.0);
+    if (p.y < 4)
+    {
+        uint idx = (uint)p.y * 16u + (uint)p.x;
+        rBuf[idx] = inner + (uint)p.y;
+        rRaw.Store(idx * 4u, inner ^ (uint)p.y);
+        rStruct[idx].v = inner * 3u + (uint)p.y;
+    }
+    o = cur;
+    sref = (inner & 1u) ? 0x33u : 0x55u;
+}
+
+#elif defined(EQ_SM51_MINPREC)
+cbuffer MinParams : register(b0)
+{
+    float4 mfIn;
+    int4 miIn;
+    uint4 muIn;
+};
+RWStructuredBuffer<float4> mpFloatOut : register(u0);
+RWStructuredBuffer<uint4> mpIntOut : register(u1);
+
+[numthreads(4, 1, 1)]
+void eq_sm51_minprec(uint3 tid : SV_DispatchThreadID)
+{
+    min16float4 f = (min16float4)mfIn + (min16float4)0.5;
+    min16float4 fm = max(abs(f.zwxy), abs(-f));
+    min16int4 si = (min16int4)miIn - (min16int4)tid.x;
+    min16int4 sres = (si >> 1) + abs(si);
+    min16uint4 ui = (min16uint4)muIn + (min16uint4)tid.x;
+    min16uint4 ures = (ui << 1) ^ (ui >> 1);
+    mpFloatOut[tid.x] = (float4)fm;
+    mpIntOut[tid.x] = uint4((uint)sres.x, (uint)sres.y, (uint)ures.x, (uint)ures.y);
+}
+
+#elif defined(EQ_SM51_TILED)
+Texture2D<float4> tt : register(t0);
+Texture2DMS<float4, 4> tms : register(t1);
+ByteAddressBuffer traw : register(t2);
+struct TEnt { uint val; };
+StructuredBuffer<TEnt> tstr : register(t3);
+RWTexture2D<float4> trwt : register(u1);
+SamplerState ts : register(s0);
+SamplerComparisonState tcs : register(s1);
+
+float4 eq_sm51_tiled(float2 uv : TEXCOORD0, int2 off : TEXCOORD1) : SV_Target0
+{
+    uint s = 0, t = 0;
+    float4 acc = tt.Sample(ts, uv, int2(0, 0), 0.5, s); t = s;
+    acc += tt.SampleBias(ts, uv, 0.5, int2(0, 0), 0.5, s); t &= s;
+    acc += tt.SampleGrad(ts, uv, float2(1, 0), float2(0, 1), int2(0, 0), 0.5, s); t &= s;
+    acc += tt.SampleLevel(ts, uv, 0.0, int2(0, 0), s); t &= s;
+    acc += tt.SampleCmp(tcs, uv, 0.5, int2(0, 0), 0.5, s); t &= s;
+    acc += tt.SampleCmpLevelZero(tcs, uv, 0.5, int2(0, 0), s); t &= s;
+    acc += tt.GatherRed(ts, uv, int2(0, 0), s); t &= s;
+    acc += tt.GatherCmpRed(tcs, uv, 0.5, int2(0, 0), s); t &= s;
+    acc += tt.GatherRed(ts, uv, off, s); t &= s;
+    acc += tt.GatherCmpRed(tcs, uv, 0.5, off, s); t &= s;
+    acc += tt.Load(int3(0, 0, 0), int2(0, 0), s); t &= s;
+    acc += tms.Load(int2(0, 0), 0, int2(0, 0), s); t &= s;
+    acc += trwt.Load(int2(0, 0), s); t &= s;
+    uint e = traw.Load(0, s); t &= s;
+    uint f = tstr.Load(0, s).val; t &= s;
+    return CheckAccessFullyMapped(t) ? (acc + (float)(e + f)) : 0;
+}
+#endif
