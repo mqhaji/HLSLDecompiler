@@ -4086,11 +4086,59 @@ public:
 	set<string> nativeUintInputs;
 	vector<uint8_t> wordTempTable; // 4-bit lane mask per register: 0=float, 0xF=all uint, else split rN/uN
 	bool hasWordTemps = false;
+	map<uint32_t, OPERAND_MIN_PRECISION> minFloatTemps;
 	vector<bool> movcNeedsBits;
 	vector<uint8_t> fusedCmpNext;
 	string mPendingCmp;
 	size_t mPendingCmpInst = SIZE_MAX;
 	size_t currentInstIndex = 0;
+
+	static bool isMinPrecFloat(OPERAND_MIN_PRECISION p)
+	{
+		return p == OPERAND_MIN_PRECISION_FLOAT_16 || p == OPERAND_MIN_PRECISION_FLOAT_2_8;
+	}
+
+	static bool isMinPrecInt(OPERAND_MIN_PRECISION p)
+	{
+		return p == OPERAND_MIN_PRECISION_SINT_16 || p == OPERAND_MIN_PRECISION_UINT_16;
+	}
+
+	static string minPrecType(OPERAND_MIN_PRECISION p, const string &width)
+	{
+		switch (p)
+		{
+			case OPERAND_MIN_PRECISION_FLOAT_16: return "min16float" + width;
+			case OPERAND_MIN_PRECISION_FLOAT_2_8: return "min10float" + width;
+			case OPERAND_MIN_PRECISION_SINT_16: return "min16int" + width;
+			case OPERAND_MIN_PRECISION_UINT_16: return "min16uint" + width;
+			default: return "";
+		}
+	}
+
+	bool isPureMinFloatTemp(const Operand &op, OPERAND_MIN_PRECISION prec) const
+	{
+		if (op.eType != OPERAND_TYPE_TEMP) return false;
+		auto it = minFloatTemps.find(op.ui32RegisterNumber);
+		return it != minFloatTemps.end() && it->second == prec;
+	}
+
+	string wrapMinPrec(const string &expr, const Operand &op, OPERAND_MIN_PRECISION prec, const string &width) const
+	{
+		if (prec == OPERAND_MIN_PRECISION_DEFAULT || isPureMinFloatTemp(op, prec)) return expr;
+		const string cast = "(" + minPrecType(prec, width) + ")";
+		if (expr.size() >= 6 && expr.compare(0, 5, "-abs(") == 0 && expr.back() == ')')
+			return "-abs(" + cast + "(" + expr.substr(5, expr.size() - 6) + "))";
+		if (expr.size() >= 5 && expr.compare(0, 4, "abs(") == 0 && expr.back() == ')')
+			return "abs(" + cast + "(" + expr.substr(4, expr.size() - 5) + "))";
+		if (!expr.empty() && expr[0] == '-')
+			return "-" + cast + "(" + expr.substr(1) + ")";
+		return cast + "(" + expr + ")";
+	}
+
+	string wrapMinPrecInt(const string &expr, const Operand &op, OPERAND_MIN_PRECISION prec, const string &width) const
+	{
+		return wrapMinPrec(expr, op, prec, width);
+	}
 
 	uint8_t wordLaneMask(unsigned reg) const
 	{
@@ -4421,6 +4469,7 @@ public:
 	{
 		wordTempTable.clear();
 		hasWordTemps = false;
+		minFloatTemps.clear();
 		movcNeedsBits.assign(code.size(), false);
 		fusedCmpNext.assign(code.size(), 0);
 		mPendingCmp.clear();
@@ -4952,7 +5001,13 @@ public:
 				else if (op == OPCODE_MOV && inst.ui32NumOperands >= 2)
 				{
 					const uint8_t dmask = destLaneMask(inst.asOperands[0]);
-					const bool raw = operandMayBeRaw(shader, inst.asOperands[1], dmask, rawMask, intCbufferSlots);
+					bool raw = false;
+					if (isMinPrecFloat(inst.asOperands[0].eMinPrecision))
+						raw = false;
+					else if (isMinPrecInt(inst.asOperands[0].eMinPrecision))
+						raw = true;
+					else
+						raw = operandMayBeRaw(shader, inst.asOperands[1], dmask, rawMask, intCbufferSlots);
 					if (raw && inst.asOperands[0].eType == OPERAND_TYPE_TEMP && inst.asOperands[1].eType == OPERAND_TYPE_TEMP)
 						rawCopyEdges.push_back({ inst.asOperands[0].ui32RegisterNumber, dmask, inst.asOperands[1].ui32RegisterNumber, inst.asOperands[1] });
 					setDstKind(0, raw);
@@ -5080,6 +5135,63 @@ public:
 				if ((after & m) != 0 && !overwritten) continue;
 				fusedCmpNext[i] = 1;
 			}
+		}
+
+		// Detect pure min-precision float temp registers so emitters avoid redundant casts.
+		for (uint32_t r = 0; r < numTemps; ++r)
+		{
+			if (wordLaneMask(r) != 0) continue;
+			OPERAND_MIN_PRECISION prec = OPERAND_MIN_PRECISION_DEFAULT;
+			bool ok = true;
+			bool wrote = false;
+			for (size_t i = 0; i < n && ok; ++i)
+			{
+				const auto &inst = code[i];
+				const auto op = inst.eOpcode;
+				if (op == OPCODE_CUSTOMDATA || op == OPCODE_NOP) continue;
+				const bool nonWrite = isNonWritingOpcode(op);
+				const uint32_t firstSrc = nonWrite ? 0u : (isTwoDestOpcode(op) ? 2u : 1u);
+				for (uint32_t d = 0; d < firstSrc && d < inst.ui32NumOperands; ++d)
+				{
+					const Operand &dst = inst.asOperands[d];
+					if (dst.eType != OPERAND_TYPE_TEMP || dst.ui32RegisterNumber != r) continue;
+					if (!isMinPrecFloat(dst.eMinPrecision)) { ok = false; break; }
+					if (!wrote) { prec = dst.eMinPrecision; wrote = true; }
+					else if (prec != dst.eMinPrecision) { ok = false; break; }
+				}
+				if (!ok) break;
+				for (uint32_t k = firstSrc; k < inst.ui32NumOperands; ++k)
+				{
+					const Operand &src = inst.asOperands[k];
+					if (src.eType != OPERAND_TYPE_TEMP || src.ui32RegisterNumber != r) continue;
+					if (isIntegerLikeOpcode(op) || isAlwaysRawOpcode(op) || op == OPCODE_SWAPC || op == OPCODE_STORE_RAW ||
+						(op == OPCODE_MOVC && movcNeedsBits[i]))
+					{
+						if (op != OPCODE_F32TOF16) { ok = false; break; }
+					}
+					if (op == OPCODE_STORE_STRUCTURED)
+					{
+						const Operand &tgt = inst.asOperands[0];
+						const ResourceGroup grp = tgt.eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW ? RGROUP_UAV : RGROUP_TEXTURE;
+						ShaderInfo *info = shader->sInfo;
+						ResourceBinding *bi = nullptr;
+						if (mWordBuffers.count({ grp, tgt.ui32RegisterNumber }) ||
+							!info || !GetResourceFromBindingPoint(grp, tgt.ui32RegisterNumber, info, &bi))
+						{
+							ok = false; break;
+						}
+					}
+					if (wrote && src.eMinPrecision != prec && src.eMinPrecision != OPERAND_MIN_PRECISION_DEFAULT)
+					{
+						ok = false; break;
+					}
+					if (!wrote && src.eMinPrecision != OPERAND_MIN_PRECISION_DEFAULT && !isMinPrecFloat(src.eMinPrecision))
+					{
+						ok = false; break;
+					}
+				}
+			}
+			if (ok && wrote) minFloatTemps[r] = prec;
 		}
 	}
 
@@ -6377,11 +6489,19 @@ public:
 				// FXC can still validate the dead path past a constant discard with /Od.
 				bool initialize = shader->eShaderType == PIXEL_SHADER && any_of(instructions->begin(), instructions->end(),
 					[](const Instruction &i) { return i.eOpcode == OPCODE_DISCARD && i.asOperands[0].eType == OPERAND_TYPE_IMMEDIATE32; });
-				string floats, words;
+				string floats, words, min16Floats, min10Floats;
 				for (int i = 0; i < numTemps; ++i)
 				{
 					const uint8_t wm = wordLaneMask(static_cast<unsigned>(i));
-					if (wm != 0xFu)
+					auto mpIt = minFloatTemps.find(static_cast<unsigned>(i));
+					if (wm != 0xFu && mpIt != minFloatTemps.end())
+					{
+						string &dst = mpIt->second == OPERAND_MIN_PRECISION_FLOAT_16 ? min16Floats : min10Floats;
+						if (!dst.empty()) dst += ",";
+						dst += "r" + to_string(i);
+						if (initialize) dst += " = 0";
+					}
+					else if (wm != 0xFu)
 					{
 						if (!floats.empty()) floats += ",";
 						floats += "r" + to_string(i);
@@ -6396,6 +6516,8 @@ public:
 				}
 				string declarations;
 				if (!floats.empty()) declarations += "  float4 " + floats + ";\n";
+				if (!min16Floats.empty()) declarations += "  min16float4 " + min16Floats + ";\n";
+				if (!min10Floats.empty()) declarations += "  min10float4 " + min10Floats + ";\n";
 				if (!words.empty()) declarations += "  uint4 " + words + ";\n";
 				declarations += "\n";
 				mOutput.insert(mOutput.end(), declarations.begin(), declarations.end());
@@ -6456,20 +6578,38 @@ public:
 				if (instr->eOpcode != OPCODE_AND)
 					mBooleanRegisters.clear();
 				currentInstIndex = iNr;
+				const OPERAND_MIN_PRECISION dstPrec = instr->ui32NumOperands ? instr->asOperands[0].eMinPrecision : OPERAND_MIN_PRECISION_DEFAULT;
+				const bool mpFloat = isMinPrecFloat(dstPrec);
+				const bool mpInt = isMinPrecInt(dstPrec);
+				const bool mpSigned = dstPrec == OPERAND_MIN_PRECISION_SINT_16;
+				auto mpF = [&](char *s, const Operand &o, const string &w) {
+					return mpFloat ? wrapMinPrec(ci(s), o, dstPrec, w) : ci(s);
+				};
+				auto mpFOut = [&](const string &expr, const string &w) {
+					return mpFloat ? "(" + minPrecType(dstPrec, w) + ")(" + expr + ")" : expr;
+				};
+				auto mpI = [&](char *s, const Operand &o, bool isSigned, const string &w) {
+					const bool useSigned = mpInt ? mpSigned : isSigned;
+					const string conv = useSigned ? ci(convertToInt(s)) : ci(convertToUInt(s));
+					return mpInt ? wrapMinPrec(conv, o, dstPrec, w) : conv;
+				};
+				auto mpIntOut = [&](const string &expr, const string &w) {
+					return mpInt ? "(" + string(mpSigned ? "int" : "uint") + w + ")(" + expr + ")" : expr;
+				};
 				switch (instr->eOpcode)
 				{
 
 					case OPCODE_ITOF:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						sprintf(buffer, "  %s = %s;\n", writeTarget(op1), ci(convertToInt(op2)).c_str());
+						sprintf(buffer, "  %s = %s;\n", writeTarget(op1), mpFOut(ci(convertToInt(op2)), swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_UTOF:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						sprintf(buffer, "  %s = %s;\n", writeTarget(op1), ci(convertToUInt(op2)).c_str());
+						sprintf(buffer, "  %s = %s;\n", writeTarget(op1), mpFOut(ci(convertToUInt(op2)), swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6499,11 +6639,20 @@ public:
 								break;
 							}
 						}
+						if (mpInt && !instr->bSaturate)
+						{
+							applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
+							const string w = swizCount(op1);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(mpI(op2, instr->asOperands[1], mpSigned, w), w).c_str());
+							appendOutput(buffer);
+							removeBoolean(op1);
+							break;
+						}
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						if (op1[0] == 'o')
 						{
@@ -6518,23 +6667,29 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = rcp(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = rcp(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(rcp(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(rcp(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						break;
 
 					case OPCODE_NOT:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						sprintf(buffer, "  %s = asfloatbits(~%s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut("~" + mpI(op2, instr->asOperands[1], true, w), w).c_str());
+						}
 						appendOutput(buffer);
 						break;
 
 					case OPCODE_INEG:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						sprintf(buffer, "  %s = asfloatbits(-(%s));\n", writeTarget(op1), ci(convertToInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut("-(" + mpI(op2, instr->asOperands[1], true, w) + ")", w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6550,7 +6705,7 @@ public:
 					case OPCODE_F16TOF32:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true);
-						sprintf(buffer, "  %s = f16tof32(%s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str());
+						sprintf(buffer, "  %s = %s;\n", writeTarget(op1), mpFOut("f16tof32(" + ci(convertToUInt(op2)) + ")", swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6559,9 +6714,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = frac(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = frac(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(frac(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(frac(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6571,10 +6726,14 @@ public:
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						mMulOperand = op3; mMulOperand2 = op2; mMulTarget = op1;
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = %s * %s;\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(%s * %s);\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpF(op3, instr->asOperands[2], w) + " * " + mpF(op2, instr->asOperands[1], w);
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6642,10 +6801,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = %s / %s;\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(%s / %s);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpF(op2, instr->asOperands[1], w) + " / " + mpF(op3, instr->asOperands[2], w);
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6722,10 +6885,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
-						if (!instr->bSaturate) {
-							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), addExpr(ci(op3), ci(op2)).c_str());
-						} else {
-							sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), addExpr(ci(op3), ci(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = addExpr(mpF(op3, instr->asOperands[2], w), mpF(op2, instr->asOperands[1], w));
+							if (!instr->bSaturate) {
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							} else {
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+							}
 						}
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -6744,7 +6911,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), addExpr(ci(convertToInt(op2)), ci(convertToInt(op3))).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = addExpr(mpI(op2, instr->asOperands[1], true, w), mpI(op3, instr->asOperands[2], true, w));
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6777,7 +6948,9 @@ public:
 						}
 						else
 						{
-							sprintf(buffer, "  %s = asfloatbits(%s & %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], true, w) + " & " + mpI(op3, instr->asOperands[2], true, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
 							appendOutput(buffer);
 						}
 						removeBoolean(op1);
@@ -6787,7 +6960,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s | %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], true, w) + " | " + mpI(op3, instr->asOperands[2], true, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						break;
 
@@ -6795,7 +6972,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s ^ %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], true, w) + " ^ " + mpI(op3, instr->asOperands[2], true, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						break;
 
@@ -6808,7 +6989,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s >> %s);\n", writeTarget(op1), ci(convertToInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], true, w) + " >> " + mpI(op3, instr->asOperands[2], true, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6817,7 +7002,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s << %s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str(), ci(convertToInt(op3)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], false, w) + " << " + mpI(op3, instr->asOperands[2], true, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6828,7 +7017,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s >> %s);\n", writeTarget(op1), ci(convertToUInt(op2)).c_str(), ci(convertToUInt(op3)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = mpI(op2, instr->asOperands[1], false, w) + " >> " + mpI(op3, instr->asOperands[2], false, w);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6918,9 +7111,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = exp2(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = exp2(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(exp2(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(exp2(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6980,9 +7173,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = log2(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = log2(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(log2(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(log2(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -6999,9 +7192,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = sqrt(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = sqrt(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(sqrt(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(sqrt(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7012,10 +7205,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = min(%s, %s);\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(min(%s, %s));\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "min(" + mpF(op3, instr->asOperands[2], w) + ", " + mpF(op2, instr->asOperands[1], w) + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7025,7 +7222,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(min(%s, %s));\n", writeTarget(op1), ci(convertToUInt(op3)).c_str(), ci(convertToUInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "min(" + mpI(op3, instr->asOperands[2], false, w) + ", " + mpI(op2, instr->asOperands[1], false, w) + ")";
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7035,7 +7236,11 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(max(%s, %s));\n", writeTarget(op1), ci(convertToUInt(op3)).c_str(), ci(convertToUInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "max(" + mpI(op3, instr->asOperands[2], false, w) + ", " + mpI(op2, instr->asOperands[1], false, w) + ")";
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7212,10 +7417,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = max(%s, %s);\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(max(%s, %s));\n", writeTarget(op1), ci(op3).c_str(), ci(op2).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "max(" + mpF(op3, instr->asOperands[2], w) + ", " + mpF(op2, instr->asOperands[1], w) + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7224,10 +7433,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = asfloatbits(min(%s, %s));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
-						else
-							sprintf(buffer, "  %s = asfloatbits(saturate(min(%s, %s)));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "min(" + mpI(op3, instr->asOperands[2], true, w) + ", " + mpI(op2, instr->asOperands[1], true, w) + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+							else
+								sprintf(buffer, "  %s = asfloatbits(saturate(%s));\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7235,10 +7448,14 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = asfloatbits(max(%s, %s));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
-						else
-							sprintf(buffer, "  %s = asfloatbits(saturate(max(%s, %s)));\n", writeTarget(op1), ci(convertToInt(op3)).c_str(), ci(convertToInt(op2)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "max(" + mpI(op3, instr->asOperands[2], true, w) + ", " + mpI(op2, instr->asOperands[1], true, w) + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+							else
+								sprintf(buffer, "  %s = asfloatbits(saturate(%s));\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7248,17 +7465,14 @@ public:
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]), false, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2]), false, true);
 						applySwizzle(op1, fixImm(op4, instr->asOperands[3]), false, true);
-						// Check for operation reorder.
-						/*
-						if (mLastStatement && mLastStatement->eOpcode == OPCODE_MUL && strstr(op4, mMulTarget.c_str()) &&
-						mMulTarget.compare(0, 3, mMulOperand, mMulOperand[0] == '-' ? 1 : 0, 3) &&
-						mMulTarget.compare(0, 3, mMulOperand2, mMulOperand2[0] == '-' ? 1 : 0, 3))
-						sprintf(op4 + ((op4[0] == '-') ? 1 : 0), "(%s * %s)", mMulOperand.c_str(), mMulOperand2.c_str());
-						*/
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = %s;\n", writeTarget(op1), addExpr(ci(op2) + " * " + ci(op3), ci(op4)).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), addExpr(ci(op2) + " * " + ci(op3), ci(op4)).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = addExpr(mpF(op2, instr->asOperands[1], w) + " * " + mpF(op3, instr->asOperands[2], w), mpF(op4, instr->asOperands[3], w));
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7268,7 +7482,11 @@ public:
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), addExpr(ci(convertToInt(op2)) + " * " + ci(convertToInt(op3)), ci(convertToInt(op4))).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = addExpr(mpI(op2, instr->asOperands[1], true, w) + " * " + mpI(op3, instr->asOperands[2], true, w), mpI(op4, instr->asOperands[3], true, w));
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7277,7 +7495,11 @@ public:
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], true), true, true);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], true), true, true);
 						applySwizzle(op1, fixImm(op4, instr->asOperands[3], true), true, true);
-						sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), addExpr(ci(convertToUInt(op2)) + " * " + ci(convertToUInt(op3)), ci(convertToUInt(op4))).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = addExpr(mpI(op2, instr->asOperands[1], false, w) + " * " + mpI(op3, instr->asOperands[2], false, w), mpI(op4, instr->asOperands[3], false, w));
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7286,10 +7508,13 @@ public:
 						remapTarget(op1);
 						applySwizzle(".xy", fixImm(op2, instr->asOperands[1]));
 						applySwizzle(".xy", fixImm(op3, instr->asOperands[2]));
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = dot(%s, %s);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(dot(%s, %s));\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
+						{
+							const string expr = "dot(" + mpF(op2, instr->asOperands[1], "2") + ", " + mpF(op3, instr->asOperands[2], "2") + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7344,10 +7569,13 @@ public:
 						remapTarget(op1);
 						applySwizzle(".xyz", fixImm(op2, instr->asOperands[1]));
 						applySwizzle(".xyz", fixImm(op3, instr->asOperands[2]));
-						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = dot(%s, %s);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
-						else
-							sprintf(buffer, "  %s = saturate(dot(%s, %s));\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
+						{
+							const string expr = "dot(" + mpF(op2, instr->asOperands[1], "3") + ", " + mpF(op3, instr->asOperands[2], "3") + ")";
+							if (!instr->bSaturate)
+								sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+							else
+								sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7395,10 +7623,13 @@ public:
 							remapTarget(op1);
 							applySwizzle(".xyzw", fixImm(op2, instr->asOperands[1]));
 							applySwizzle(".xyzw", fixImm(op3, instr->asOperands[2]));
-							if (!instr->bSaturate)
-								sprintf(buffer, "  %s = dot(%s, %s);\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
-							else
-								sprintf(buffer, "  %s = saturate(dot(%s, %s));\n", writeTarget(op1), ci(op2).c_str(), ci(op3).c_str());
+							{
+								const string expr = "dot(" + mpF(op2, instr->asOperands[1], "4") + ", " + mpF(op3, instr->asOperands[2], "4") + ")";
+								if (!instr->bSaturate)
+									sprintf(buffer, "  %s = %s;\n", writeTarget(op1), expr.c_str());
+								else
+									sprintf(buffer, "  %s = saturate(%s);\n", writeTarget(op1), expr.c_str());
+							}
 							appendOutput(buffer);
 							removeBoolean(op1);
 							// XXX NOTE Duplicated code above!!!
@@ -7452,9 +7683,9 @@ public:
 							// support is clearly unfinished and no explanation
 							// for this change was provided.
 							//
-							sprintf(buffer, "  %s = rsqrt(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = rsqrt(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						} else {
-							sprintf(buffer, "  %s = saturate(rsqrt(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(rsqrt(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						}
 						appendOutput(buffer);
 						removeBoolean(op1);
@@ -7467,9 +7698,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = floor(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = floor(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(floor(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(floor(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7479,9 +7710,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = ceil(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = ceil(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(ceil(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(ceil(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7495,9 +7726,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = trunc(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = trunc(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(trunc(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(trunc(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7511,9 +7742,9 @@ public:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 						if (!instr->bSaturate)
-							sprintf(buffer, "  %s = round(%s);\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = round(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(round(%s));\n", writeTarget(op1), ci(op2).c_str());
+							sprintf(buffer, "  %s = saturate(round(%s));\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7521,7 +7752,11 @@ public:
 					case OPCODE_FTOI:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						sprintf(buffer, "  %s = asfloatbits((int%s)%s);\n", writeTarget(op1), swizCount(op1).c_str(), ci(op2).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "(" + string(mpInt ? (mpSigned ? "min16int" : "min16uint") : "int") + w + ")" + ci(op2);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7529,7 +7764,11 @@ public:
 					case OPCODE_FTOU:
 						remapTarget(op1);
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
-						sprintf(buffer, "  %s = asfloatbits((uint%s)%s);\n", writeTarget(op1), swizCount(op1).c_str(), ci(op2).c_str());
+						{
+							const string w = swizCount(op1);
+							const string expr = "(" + string(mpInt ? (mpSigned ? "min16int" : "min16uint") : "uint") + w + ")" + ci(op2);
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1), mpIntOut(expr, w).c_str());
+						}
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7597,22 +7836,26 @@ public:
 							condExpr = ci(op2);
 						}
 						// Only preserve raw bits when a selected operand may hold an integer, subnormal, or sign mask.
-						const bool integer = !instr->bSaturate && (currentInstIndex < movcNeedsBits.size() ? movcNeedsBits[currentInstIndex] : true);
+						const bool integer = !instr->bSaturate && (mpInt || (currentInstIndex < movcNeedsBits.size() ? movcNeedsBits[currentInstIndex] : true));
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], integer), integer, true);
 						applySwizzle(op1, fixImm(op4, instr->asOperands[3], integer), integer, true);
+						const string w = swizCount(op1);
 						if (integer)
 						{
 							auto bits = [&](char *value, const Operand &operand) {
 								// movc source modifiers operate on the float before the bitcast.
-								return operand.eType == OPERAND_TYPE_IMMEDIATE32 ? ci(convertToUInt(value)) : "asuint(" + ci(value) + ")";
+								string raw = operand.eType == OPERAND_TYPE_IMMEDIATE32 ? ci(convertToUInt(value)) : "asuint(" + ci(value) + ")";
+								return mpInt ? wrapMinPrec(raw, operand, dstPrec, w) : raw;
 							};
-							sprintf(buffer, "  %s = asfloatbits(%s ? %s : %s);\n", writeTarget(op1), condExpr.c_str(),
-								bits(op3, instr->asOperands[2]).c_str(), bits(op4, instr->asOperands[3]).c_str());
+							sprintf(buffer, "  %s = asfloatbits(%s);\n", writeTarget(op1),
+								mpIntOut(condExpr + " ? " + bits(op3, instr->asOperands[2]) + " : " + bits(op4, instr->asOperands[3]), w).c_str());
 						}
 						else if (!instr->bSaturate)
-							sprintf(buffer, "  %s = %s ? %s : %s;\n", writeTarget(op1), condExpr.c_str(), ci(op3).c_str(), ci(op4).c_str());
+							sprintf(buffer, "  %s = %s ? %s : %s;\n", writeTarget(op1), condExpr.c_str(),
+								mpF(op3, instr->asOperands[2], w).c_str(), mpF(op4, instr->asOperands[3], w).c_str());
 						else
-							sprintf(buffer, "  %s = saturate(%s ? %s : %s);\n", writeTarget(op1), condExpr.c_str(), ci(op3).c_str(), ci(op4).c_str());
+							sprintf(buffer, "  %s = saturate(%s ? %s : %s);\n", writeTarget(op1), condExpr.c_str(),
+								mpF(op3, instr->asOperands[2], w).c_str(), mpF(op4, instr->asOperands[3], w).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
@@ -7641,8 +7884,19 @@ public:
 							(instr->eOpcode == OPCODE_LT || instr->eOpcode == OPCODE_ILT || instr->eOpcode == OPCODE_ULT) ? "<" : ">=";
 						applySwizzle(op1, fixImm(op2, instr->asOperands[1], isInt || isUint), isInt || isUint, !isInt && !isUint);
 						applySwizzle(op1, fixImm(op3, instr->asOperands[2], isInt || isUint), isInt || isUint, !isInt && !isUint);
-						const string lhs = isInt ? ci(convertToInt(op2)) : isUint ? ci(convertToUInt(op2)) : ci(op2);
-						const string rhs = isInt ? ci(convertToInt(op3)) : isUint ? ci(convertToUInt(op3)) : ci(op3);
+						string lhs = isInt ? ci(convertToInt(op2)) : isUint ? ci(convertToUInt(op2)) : ci(op2);
+						string rhs = isInt ? ci(convertToInt(op3)) : isUint ? ci(convertToUInt(op3)) : ci(op3);
+						const OPERAND_MIN_PRECISION p1 = instr->asOperands[1].eMinPrecision;
+						const OPERAND_MIN_PRECISION p2 = instr->asOperands[2].eMinPrecision;
+						const OPERAND_MIN_PRECISION sharedP = p1 != OPERAND_MIN_PRECISION_DEFAULT ? p1 : p2;
+						if (sharedP != OPERAND_MIN_PRECISION_DEFAULT)
+						{
+							const string w = swizCount(op1);
+							if (p1 != OPERAND_MIN_PRECISION_DEFAULT) lhs = wrapMinPrec(lhs, instr->asOperands[1], p1, w);
+							else if (instr->asOperands[1].eType == OPERAND_TYPE_IMMEDIATE32) lhs = wrapMinPrec(lhs, instr->asOperands[1], sharedP, w);
+							if (p2 != OPERAND_MIN_PRECISION_DEFAULT) rhs = wrapMinPrec(rhs, instr->asOperands[2], p2, w);
+							else if (instr->asOperands[2].eType == OPERAND_TYPE_IMMEDIATE32) rhs = wrapMinPrec(rhs, instr->asOperands[2], sharedP, w);
+						}
 						const string cmpExpr = lhs + " " + sym + " " + rhs;
 						if (!preciseInstruction && iNr < fusedCmpNext.size() && fusedCmpNext[iNr])
 						{
@@ -8628,42 +8882,42 @@ public:
 					case OPCODE_DERIV_RTX_COARSE:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddx_coarse(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddx_coarse(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_DERIV_RTX_FINE:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddx_fine(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddx_fine(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_DERIV_RTY_COARSE:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddy_coarse(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddy_coarse(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_DERIV_RTY_FINE:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddy_fine(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddy_fine(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_DERIV_RTX:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddx(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddx(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;
 					case OPCODE_DERIV_RTY:
 						remapTarget(op1);
 						applySwizzle(op1, op2);
-						sprintf(buffer, "  %s = ddy(%s);\n", writeTarget(op1), op2);
+						sprintf(buffer, "  %s = ddy(%s);\n", writeTarget(op1), mpF(op2, instr->asOperands[1], swizCount(op1)).c_str());
 						appendOutput(buffer);
 						removeBoolean(op1);
 						break;

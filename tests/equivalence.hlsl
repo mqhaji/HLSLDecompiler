@@ -485,12 +485,16 @@ void eq_sm51_minprec(uint3 tid : SV_DispatchThreadID)
 {
     min16float4 f = (min16float4)mfIn + (min16float4)0.5;
     min16float4 fm = max(abs(f.zwxy), abs(-f));
+    min16float4 fr = mad(fm, (min16float4)0.25, rcp(fm + (min16float4)1.0));
+    min16float4 fc = (fm.x > (min16float)1.0) ? fr : fm;
     min16int4 si = (min16int4)miIn - (min16int4)tid.x;
     min16int4 sres = (si >> 1) + abs(si);
+    min16int neg = (min16int)(-7 - (int)tid.x);
+    min16uint negToU = (min16uint)neg;
     min16uint4 ui = (min16uint4)muIn + (min16uint4)tid.x;
     min16uint4 ures = (ui << 1) ^ (ui >> 1);
-    mpFloatOut[tid.x] = (float4)fm;
-    mpIntOut[tid.x] = uint4((uint)sres.x, (uint)sres.y, (uint)ures.x, (uint)ures.y);
+    mpFloatOut[tid.x] = (float4)fc;
+    mpIntOut[tid.x] = uint4((uint)sres.x, (uint)negToU, (uint)ures.x, (uint)ures.y);
 }
 
 #elif defined(EQ_SM51_TILED)
